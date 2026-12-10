@@ -44,9 +44,7 @@ def can_retain(
     if r == ActorRole.WORKER:
         # Workers may only submit unverified / supported assertions
         return status in {MemoryStatus.UNVERIFIED, MemoryStatus.SUPPORTED}
-    if r in _AUTHORITATIVE_WRITE | {ActorRole.FACT_CHECKER, ActorRole.INDEPENDENT_REVIEWER}:
-        return True
-    return False
+    return r in _AUTHORITATIVE_WRITE | {ActorRole.FACT_CHECKER, ActorRole.INDEPENDENT_REVIEWER}
 
 
 def can_correct(role: ActorRole | str) -> bool:

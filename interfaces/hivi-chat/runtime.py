@@ -506,11 +506,6 @@ def slot_for(background: bool) -> int | None:
     return BACKGROUND_SLOT if background else CHAT_SLOT
 
 
-def _set_ctx(args: list[str], ctx: int) -> None:
-    i = args.index("-c")
-    args[i + 1] = str(ctx)
-
-
 # Context window (prompt + answer, in tokens). One place decides it, so the
 # launch flags, STATE.context_size and the proxy's prompt budget always agree.
 # Big by default (memory is spent for room): 32K for dense models, 64K for MoE

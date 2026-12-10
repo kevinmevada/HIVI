@@ -36,26 +36,3 @@ def log_plan(
         }
     )
 
-
-def log_outcome(
-    *,
-    model_id: str | None,
-    engine: str | None,
-    finish_reason: str | None,
-    completion_tokens: int | None,
-    empty: bool,
-    truncated: bool,
-    path: str | None = None,
-) -> None:
-    log_event(
-        {
-            "type": "outcome",
-            "model_id": model_id,
-            "engine": engine,
-            "finish_reason": finish_reason,
-            "completion_tokens": completion_tokens,
-            "empty": empty,
-            "truncated": truncated,
-            "path": path,
-        }
-    )

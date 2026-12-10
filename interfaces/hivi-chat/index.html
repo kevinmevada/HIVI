@@ -676,11 +676,6 @@
       color: var(--red);
     }
 
-    .health-muted {
-      color: var(--label-3);
-      font-size: 12px;
-    }
-
     #healthLabel span+span::before {
       content: " · ";
     }
@@ -1393,56 +1388,6 @@
         transform: none;
         filter: none;
       }
-    }
-
-    .image-card {
-      width: min(620px, 100%);
-      padding: 10px;
-      border: 0.5px solid var(--sep);
-      border-radius: 20px;
-      background: var(--bg-elev);
-      box-shadow: 0 8px 26px rgba(0, 0, 0, 0.08);
-    }
-
-    .image-card img {
-      display: block;
-      width: 100%;
-      max-height: 620px;
-      object-fit: contain;
-      border-radius: 14px;
-      background: var(--fill-2);
-    }
-
-    .image-card .image-prompt {
-      margin: 10px 4px 8px;
-      color: var(--label-2);
-      font-size: 13px;
-      line-height: 1.4;
-    }
-
-    .image-card .image-actions {
-      display: flex;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-
-    .image-card .image-actions button,
-    .image-card .image-actions a {
-      padding: 5px 10px;
-      border: 0;
-      border-radius: 999px;
-      background: var(--fill);
-      color: var(--label-2);
-      font: inherit;
-      font-size: 12px;
-      text-decoration: none;
-      cursor: pointer;
-    }
-
-    .image-card .image-actions button:hover,
-    .image-card .image-actions a:hover {
-      background: var(--fill-2);
-      color: var(--label);
     }
 
     .msg.assistant {
@@ -4050,30 +3995,6 @@
       thread.appendChild(wrap);
       updateEmpty();
       return { wrap, body };
-    }
-
-    function addImageCard({ imageUrl, prompt, seed }) {
-      const wrap = el("div", "msg assistant");
-      const card = el("div", "image-card");
-      const image = el("img");
-      image.src = imageUrl;
-      image.alt = prompt;
-      image.loading = "lazy";
-      const caption = el("div", "image-prompt", prompt);
-      const actions = el("div", "image-actions");
-      const download = el("a", "", "Download");
-      download.href = imageUrl;
-      download.download = "hivi-image.png";
-      const again = el("button", "", "Regenerate");
-      again.type = "button";
-      again.addEventListener("click", () => generateImage(prompt));
-      actions.append(download, again);
-      if (seed != null) actions.appendChild(el("span", "image-prompt", `Seed ${seed}`));
-      card.append(image, caption, actions);
-      wrap.appendChild(card);
-      thread.appendChild(wrap);
-      updateEmpty();
-      requestAnimationFrame(() => scrollToBottom(true));
     }
 
     // Image generation: a job on the server, a live canvas here (polls every 600 ms).

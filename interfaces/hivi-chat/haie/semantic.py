@@ -199,14 +199,6 @@ def _timings(data: dict[str, Any]) -> tuple[float | None, float | None]:
     return prompt_ms, predicted_ms
 
 
-# Short-key example kept for optional probe only — not used as primary (empty/final
-# regressions on gpt-oss). Parser still accepts compact keys via _expand_compact.
-_COMPACT_SYSTEM = (
-    "Classify. JSON only in final answer. Short keys OK: "
-    '{"i":["coding","explanation"],"p":"coding","c":3,"d":"explain_and_optimize","n":2048,"r":true,"f":0.9}'
-)
-
-
 def _one_classify_call(
     *,
     client: httpx.Client,

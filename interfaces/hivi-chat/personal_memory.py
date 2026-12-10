@@ -445,14 +445,6 @@ class MemoryStore:
             ).fetchall()
         return {r["id"]: v for r in rows if (v := unpack_vector(r["embedding"]))}
 
-    def missing_vectors(self, limit: int = 64) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
-                f"SELECT {', '.join(_COLUMNS)} FROM memories WHERE embedding IS NULL "
-                "ORDER BY id LIMIT ?", (limit,)
-            ).fetchall()
-        return [self._row(r) for r in rows]
-
     def set_vector(self, memory_id: int, vec: list[float], model: str) -> None:
         with self._lock:
             self._conn.execute(

@@ -52,10 +52,6 @@ class MemoryManager:
         self.actor_project_id = actor_project_id
 
     @property
-    def provider_name(self) -> str:
-        return getattr(self._provider, "name", type(self._provider).__name__)
-
-    @property
     def ledger(self) -> EventLedger:
         return self._ledger
 

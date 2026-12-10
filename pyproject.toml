@@ -14,7 +14,6 @@ dependencies = [
   "fastapi>=0.162.0",
   "httpx>=0.28.1",
   "huggingface-hub>=2.4.0",
-  "langchain-core>=1.7.3",
   "langgraph>=1.2.19",
   "langgraph-checkpoint-sqlite>=3.0.0",
   "psutil>=7.2.2",
@@ -38,6 +37,7 @@ packages = ["src/hivi"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = ["server: image tests that also install a fake sd-server"]
 
 [tool.ruff]

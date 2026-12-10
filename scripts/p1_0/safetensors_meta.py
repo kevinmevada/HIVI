@@ -76,8 +76,6 @@ def inspect_json_config(path: Path) -> dict[str, Any]:
             "quantization_config",
             "tie_word_embeddings",
         ]
-        extracted = {k: data.get(k, "UNKNOWN") for k in keys if k in data or True}
-        # keep only present or interesting
         extracted = {k: data.get(k, "UNKNOWN") for k in keys}
         return {"ok": True, "path": str(path), "extracted": extracted, "raw_keys": sorted(data.keys())[:80]}
     except Exception as e:  # noqa: BLE001

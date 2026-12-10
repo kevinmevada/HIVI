@@ -45,6 +45,7 @@ data/
 *.gguf.partial
 Models/
 Models/.hf_cache/
+.hf_cache/
 
 # Runtime / logs / local caches
 *.log
