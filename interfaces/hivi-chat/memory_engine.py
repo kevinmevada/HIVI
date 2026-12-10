@@ -197,25 +197,31 @@ class Recall:
         self.embed_model = "local"
 
     async def for_message(self, text: str) -> list[dict[str, Any]]:
+        # Runs before every chat reply: the SQLite reads and the scoring (linear in
+        # the number of memories) go to a worker thread so other replies that are
+        # streaming never stall behind them.
         store = self._store_fn()
-        items = store.all()
+        items = await asyncio.to_thread(store.all)
         if not items or len(pm.tokens(text)) == 0:
             return []
         scored: list[tuple[float, dict]] = []
         if self.embed_base:
-            vectors = store.vectors()
+            vectors = await asyncio.to_thread(store.vectors)
             missing = [m for m in items if m["id"] not in vectors][:32]
             if missing:
                 vecs = await embed(self.embed_base, [m["text"] for m in missing], self.embed_model)
                 if vecs:
+                    def save() -> None:
+                        for m, v in zip(missing, vecs, strict=False):
+                            store.set_vector(m["id"], v, self.embed_model)
+                    await asyncio.to_thread(save)
                     for m, v in zip(missing, vecs, strict=False):
-                        store.set_vector(m["id"], v, self.embed_model)
                         vectors[m["id"]] = v
             q = await embed(self.embed_base, [text[:1000]], self.embed_model)
             if q:
-                scored = pm.recall_vectors(q[0], items, vectors)
+                scored = await asyncio.to_thread(pm.recall_vectors, q[0], items, vectors)
         if not scored:
-            scored = pm.recall_lexical(text, items)
+            scored = await asyncio.to_thread(pm.recall_lexical, text, items)
         return pm.fit_budget([m for _, m in scored])
 
 

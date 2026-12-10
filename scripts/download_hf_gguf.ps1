@@ -35,14 +35,21 @@ New-Item -ItemType Directory -Force -Path $HfHome | Out-Null
 $env:HF_HOME = $HfHome
 $env:HUGGINGFACE_HUB_CACHE = Join-Path $HfHome "hub"
 $env:HF_HUB_CACHE = $env:HUGGINGFACE_HUB_CACHE
-$env:HF_HUB_DISABLE_XET = "1"
+# Xet stays on: HF refuses very large files (e.g. ~47 GB GGUFs) without it.
+# Its cache and logs are pinned locally so a stale D:\ path is never used.
+$env:HF_XET_CACHE = Join-Path $HfHome "xet"
+$env:HF_HUB_DISABLE_XET = "0"
 $env:HF_HUB_DISABLE_PROGRESS_BARS = "0"
 $env:PYTHONUNBUFFERED = "1"
 $env:TQDM_MININTERVAL = "0.2"
 
-Write-Host "HF_HOME: $env:HF_HOME (local; Xet off)" -ForegroundColor DarkGray
+Write-Host "HF_HOME: $env:HF_HOME (local; Xet on, cache $env:HF_XET_CACHE)" -ForegroundColor DarkGray
 Write-Host ""
 
+# uv and hf write progress to stderr. With "Stop", PowerShell turns that into a
+# terminating error whenever stderr is redirected (scripts, background jobs), so
+# success is judged by the exit code alone.
+$ErrorActionPreference = "Continue"
 if ($Include.Count -gt 0) {
     $downloadArgs = @("download", $Repo)
     foreach ($pattern in $Include) {
@@ -53,6 +60,7 @@ if ($Include.Count -gt 0) {
 } else {
     & uv run hf download $Repo --local-dir $OutDir
 }
+$ErrorActionPreference = "Stop"
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Download failed (exit $LASTEXITCODE)." -ForegroundColor Red
     exit $LASTEXITCODE

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import codecs
 import json
 import os
 import re
@@ -37,6 +38,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from haie import plan_request
+from haie.adapters import consistent_thinking
 from hivi_paths import paths
 from registry import (
     EMBEDDING,
@@ -56,6 +58,7 @@ from runtime import (
     note_speed,
     note_switch_wait,
     select_model,
+    slot_for,
     status_dict,
     stop_runtime,
 )
@@ -70,6 +73,7 @@ async def _lifespan(_app: FastAPI):
     backups.start_scheduler()
     yield
     memory_engine.EXTRACTOR.cancel()
+    await _close_backend_client()
     await asyncio.to_thread(image_server.SERVER.stop)
     # Side services are HIVI-owned processes; don't leave them running.
     await asyncio.to_thread(aux_services.stop_all)
@@ -96,6 +100,39 @@ class _MemoryEditsRefreshProfiles:
 
 app.add_middleware(_MemoryEditsRefreshProfiles)
 _TIMEOUT = httpx.Timeout(600.0, connect=30.0)
+
+# One pooled client for every call to the local backend. A new client per request
+# cost ~7 ms to build (TLS context, transport) plus a fresh TCP connect, on every
+# chat message, read-ahead and memory call. Connections are kept alive briefly and
+# dropped by httpcore if the backend restarted. Bound to the running event loop.
+_BACKEND_CLIENT: dict[str, Any] = {"key": None, "client": None}
+
+
+def _backend_client() -> httpx.AsyncClient:
+    key = (asyncio.get_running_loop(), httpx.AsyncClient)
+    client = _BACKEND_CLIENT["client"]
+    if client is None or _BACKEND_CLIENT["key"] != key or getattr(client, "is_closed", False):
+        client = httpx.AsyncClient(
+            timeout=_TIMEOUT,
+            # No cap on open connections (as before: long streams never queue);
+            # only the idle ones kept for reuse are limited.
+            limits=httpx.Limits(max_connections=None, max_keepalive_connections=8,
+                                keepalive_expiry=5.0),
+        )
+        _BACKEND_CLIENT.update(key=key, client=client)
+    return client
+
+
+async def _close_backend_client() -> None:
+    client, _BACKEND_CLIENT["client"] = _BACKEND_CLIENT["client"], None
+    _BACKEND_CLIENT["key"] = None
+    if client is not None and hasattr(client, "aclose"):
+        try:
+            await client.aclose()
+        except Exception:  # noqa: BLE001 - shutting down
+            pass
+
+
 _HAIE_EXPOSE = (
     "X-HIVI-HAIE-Path, X-HIVI-HAIE-Intents, X-HIVI-HAIE-Complexity, "
     "X-HIVI-HAIE-Deliverable, X-HIVI-HAIE-Reasoning, X-HIVI-HAIE-Length, "
@@ -486,6 +523,7 @@ async def _enhance_prompt(job: image_gen.Job) -> None:
                     "chat_template_kwargs": {"enable_thinking": False},
                     "reasoning_effort": "low",
                 }
+                payload = _fix_thinking_obj(payload)
                 async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=3.0)) as client:
                     r = await client.post(f"{BACKEND_BASE}/v1/chat/completions", json=payload)
                 if r.status_code < 400:
@@ -569,7 +607,8 @@ async def api_images_generate(request: Request):
     if not isinstance(prompt, str) or not prompt.strip():
         raise HTTPException(400, "prompt must be a non-empty string")
     try:
-        prof = image_gen.profile_for(image_gen.discover().model)
+        setup = image_gen.discover()
+        prof = image_gen.profile_for(setup.model, setup.lora)
         aspect = str(body.get("aspect") or "")
         default_w, default_h = image_gen.ASPECTS.get(aspect, prof.size)
         width = int(body.get("width") or default_w)
@@ -927,7 +966,8 @@ async def api_select(request: Request):
         GATE.open()
         SWITCH_LOCK.release()
     code = 200 if state.status == "ready" else 500
-    return JSONResponse(status_dict(), status_code=code)
+    # status_dict probes the backend over HTTP (up to seconds): never on the event loop.
+    return JSONResponse(await asyncio.to_thread(status_dict), status_code=code)
 
 
 @app.post("/api/engine")
@@ -966,7 +1006,37 @@ async def api_stop():
     finally:
         GATE.open()
         SWITCH_LOCK.release()
-    return status_dict()
+    return await asyncio.to_thread(status_dict)
+
+
+def _fix_thinking_obj(body: Any) -> Any:
+    """consistent_thinking for the loaded llama.cpp model (see haie.adapters)."""
+    if STATE.engine != "llama" or not STATE.model_id or not isinstance(body, dict) \
+            or body.get("reasoning_effort") is None:
+        return body
+    try:
+        entry = get_model(STATE.model_id)
+    except Exception:
+        entry = None
+    if entry is None:
+        return body
+    return consistent_thinking(body, toggle=entry.thinking == "toggle", efforts=entry.efforts)
+
+
+def _fix_thinking(path: str, body: bytes | None) -> bytes | None:
+    """Same, on raw request bytes; skips parsing when no effort is set."""
+    if not body or not path.endswith("chat/completions") or STATE.engine != "llama" \
+            or b"reasoning_effort" not in body:
+        return body
+    try:
+        obj = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return body
+    before = obj.get("reasoning_effort") if isinstance(obj, dict) else None
+    obj = _fix_thinking_obj(obj)
+    if not isinstance(obj, dict) or obj.get("reasoning_effort") == before:
+        return body
+    return json.dumps(obj).encode("utf-8")
 
 
 def _forward_headers(request: Request) -> dict[str, str]:
@@ -990,16 +1060,17 @@ async def _proxy_buffered(
         url = f"{url}?{request.url.query}"
     if body is None:
         body = await request.body()
-    async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-        try:
-            upstream = await client.request(
-                request.method,
-                url,
-                content=body,
-                headers=_forward_headers(request),
-            )
-        except httpx.RequestError as e:
-            raise HTTPException(502, f"backend unreachable: {e}") from e
+    if base == BACKEND_BASE:
+        body = _fix_thinking(path, body)
+    try:
+        upstream = await _backend_client().request(
+            request.method,
+            url,
+            content=body,
+            headers=_forward_headers(request),
+        )
+    except httpx.RequestError as e:
+        raise HTTPException(502, f"backend unreachable: {e}") from e
     excluded = {"content-encoding", "transfer-encoding", "content-length", "connection"}
     out_headers = {k: v for k, v in upstream.headers.items() if k.lower() not in excluded}
     if extra_headers:
@@ -1019,6 +1090,10 @@ class _SpeedTracker:
         self.server_tps: float | None = None
         self.server_tokens: int | None = None
         self.text: list[str] = []   # reply content, for the memory pass
+        self._text_len = 0
+        # Network chunks can split a multi-byte character (Hindi, emoji): decode
+        # incrementally, or the memory pass learns from U+FFFD garbage.
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     def _event(self, data: str) -> None:
         if not data or data == "[DONE]":
@@ -1052,15 +1127,16 @@ class _SpeedTracker:
                 self.first_content = now
             self.last_content = now
             self.content_chunks += 1
-            if sum(map(len, self.text)) < 20000:
+            if self._text_len < 20000:
                 self.text.append(piece)
+                self._text_len += len(piece)
 
     @property
     def reply_text(self) -> str:
         return "".join(self.text)
 
     def feed(self, chunk: bytes) -> None:
-        self.buffer += chunk.decode("utf-8", errors="replace")
+        self.buffer += self._decoder.decode(chunk)
         lines = self.buffer.splitlines()
         self.buffer = "" if self.buffer.endswith(("\n", "\r")) else lines.pop() if lines else self.buffer
         for line in lines:
@@ -1137,7 +1213,8 @@ async def _proxy_stream(
     url = f"{BACKEND_BASE}/{path}"
     if request.url.query:
         url = f"{url}?{request.url.query}"
-    client = httpx.AsyncClient(timeout=_TIMEOUT)
+    client = _backend_client()
+    body = _fix_thinking(path, body) or body
 
     try:
         req = client.build_request(
@@ -1148,7 +1225,6 @@ async def _proxy_stream(
         )
         upstream = await client.send(req, stream=True)
     except httpx.RequestError as e:
-        await client.aclose()
         if on_close:
             on_close()
         raise HTTPException(502, f"backend unreachable: {e}") from e
@@ -1170,8 +1246,9 @@ async def _proxy_stream(
                     if tracker:
                         tracker.feed(chunk)
         finally:
+            # A reply cut short (Stop, closed tab) closes its connection here, which
+            # is what makes llama.cpp stop generating; a finished one is pooled.
             await upstream.aclose()
-            await client.aclose()
             if tracker:
                 tracker.finish()
             if on_close:
@@ -1432,9 +1509,6 @@ def _schedule_extraction(user_text: str, reply_text: str, ctx: dict[str, Any]) -
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    settings = pm.store().settings()
-    if not (settings["memory_enabled"] and settings["auto_memory"]):
-        return
 
     async def wait_idle() -> None:
         # Let the GPU go quiet: no chat in flight, and a short pause so a follow-up
@@ -1446,6 +1520,11 @@ def _schedule_extraction(user_text: str, reply_text: str, ctx: dict[str, Any]) -
             await asyncio.sleep(0.5)
 
     async def run() -> None:
+        # Read off the event loop: this ran (a SQLite read) inside the reply
+        # stream's last step, on every chat message.
+        settings = await asyncio.to_thread(pm.store().settings)
+        if not (settings["memory_enabled"] and settings["auto_memory"]):
+            return
         if not await GATE.enter(30.0, background=True):
             return
         try:
@@ -1847,14 +1926,17 @@ async def _prefill(raw: bytes, ctx: dict[str, Any], request: Request) -> Respons
     current = await asyncio.to_thread(_current_backend_model)
     body.update({"model": current or body.get("model") or "local", "stream": False,
                  "max_tokens": 1, "temperature": 0.0, "cache_prompt": True})
+    slot = slot_for(background=False)
+    if slot is not None:
+        body["id_slot"] = slot   # the slot the real message will use
     body.pop("stream_options", None)
+    body = _fix_thinking_obj(body)
     # Background: a model switch never waits for a read-ahead.
     if not await GATE.enter(5.0, background=True):
         return Response(status_code=204, headers={"X-HIVI-Prefill": "skipped"})
     t0 = time.perf_counter()
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-            r = await client.post(f"{BACKEND_BASE}/v1/chat/completions", json=body)
+        r = await _backend_client().post(f"{BACKEND_BASE}/v1/chat/completions", json=body)
         ok = r.status_code < 400
     except httpx.HTTPError:
         ok = False
@@ -1873,6 +1955,20 @@ def _requested_model(raw: bytes) -> str | None:
         return None
     model = body.get("model") if isinstance(body, dict) else None
     return model if isinstance(model, str) else None
+
+
+def _with_slot(raw: bytes, slot: int | None) -> bytes:
+    """Pin a llama.cpp request to its slot (runtime.slot_for); a client's own id_slot wins."""
+    if slot is None:
+        return raw
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return raw
+    if not isinstance(body, dict) or "id_slot" in body:
+        return raw
+    body["id_slot"] = slot
+    return json.dumps(body).encode("utf-8")
 
 
 def _with_backend_model(raw: bytes, current: str | None) -> bytes:
@@ -1947,6 +2043,8 @@ async def openai_proxy(path: str, request: Request):
             # Router mode needs a real preset name even for "local" / unknown names.
             current = await asyncio.to_thread(_current_backend_model)
             raw = _with_backend_model(raw, current)
+        # Before HAIE and fitting, so continuation parts (built from this body) keep it.
+        raw = _with_slot(raw, slot_for(request.headers.get("x-hivi-internal") == "memory"))
         extra: dict[str, str] = {}
         adapted = raw
         if path.endswith("chat/completions"):
@@ -2304,15 +2402,27 @@ def _current_backend_model() -> str | None:
     routed = backend_model_name()  # router mode: /v1/models lists every preset
     if routed:
         return routed
+    # One backend process serves one model under one name: ask once per process
+    # instead of an extra HTTP round trip before every chat and memory request.
+    key = (STATE.pid, STATE.model_id)
+    cacheable = STATE.pid is not None and STATE.status == "ready"
+    if cacheable and _BACKEND_ID["key"] == key:
+        return _BACKEND_ID["id"]
     try:
         with httpx.Client(timeout=3.0) as client:
             r = client.get(f"{BACKEND_BASE}/v1/models")
             rows = r.json().get("data") or []
             if rows and isinstance(rows[0], dict) and rows[0].get("id"):
-                return str(rows[0]["id"])
+                name = str(rows[0]["id"])
+                if cacheable:
+                    _BACKEND_ID.update(key=key, id=name)
+                return name
     except Exception:
         return None
     return None
+
+
+_BACKEND_ID: dict[str, Any] = {"key": None, "id": None}
 
 
 @app.api_route("/memory/v1/{path:path}", methods=["GET", "POST"])
@@ -2341,6 +2451,8 @@ async def memory_proxy(path: str, request: Request):
                         raw = json.dumps(body).encode("utf-8")
                 except Exception:
                     pass
+                if path.endswith("completions"):
+                    raw = _with_slot(raw, slot_for(background=True))
             try:
                 resp = await _proxy_buffered(request, f"v1/{path}", raw)
             except HTTPException:

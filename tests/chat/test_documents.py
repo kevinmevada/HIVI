@@ -10,6 +10,7 @@ import memory_engine
 import pasted
 import personal_memory as pm
 import pytest
+import runtime
 import server
 from fastapi.responses import Response
 from haie import plan_request
@@ -196,3 +197,54 @@ async def test_read_ahead_skipped_when_it_cannot_help(store, llama_ready, monkey
         r = await c.post("/v1/chat/completions", headers={**HEADERS, "X-HIVI-Prefill": "1"}, json=huge)
         assert r.headers["X-HIVI-Prefill"] == "skipped"
     assert llama_ready["prefill"] == []
+
+
+# ------------------------------------------------ warm-up and llama slots -- #
+
+async def test_warm_up_after_load_is_the_first_message_minus_its_words(store, llama_ready):
+    """The UI warms a freshly loaded model with an empty turn: the first real message
+    must reuse all of it (same system prompt, same slot) and only add its own words."""
+    store.add("Roommate is Ayush", category="people")
+    system = {"role": "system", "content": "You are HIVI."}
+    async with RealClient(transport=httpx.ASGITransport(app=server.app), base_url="http://h") as c:
+        r = await c.post("/v1/chat/completions", headers={**HEADERS, "X-HIVI-Prefill": "1"}, json={
+            "model": "m", "stream": True, "messages": [system, {"role": "user", "content": ""}]})
+        assert r.status_code == 204 and r.headers["X-HIVI-Prefill"] == "read"
+        await c.post("/v1/chat/completions", headers=HEADERS, json={
+            "model": "m", "stream": True, "messages": [system, {"role": "user", "content": "hey"}]})
+    pre, real = llama_ready["prefill"][0], llama_ready["chat"][0]
+    assert pre["messages"][0] == real["messages"][0]           # the expensive part, read once
+    assert "Ayush" in pre["messages"][0]["content"]
+    assert pre["id_slot"] == real["id_slot"] == runtime.CHAT_SLOT == 0
+
+
+async def test_memory_learning_never_takes_the_chat_slot(store, llama_ready, monkeypatch):
+    seen = []
+
+    async def buffered(request, path, body=None, extra_headers=None, **kw):
+        seen.append(json.loads(body))
+        return Response(content=json.dumps({"choices": [{"message": {"content": "{}"},
+                                                          "finish_reason": "stop"}]}).encode(),
+                        media_type="application/json")
+
+    monkeypatch.setattr(server, "_proxy_buffered", buffered)
+    async with RealClient(transport=httpx.ASGITransport(app=server.app), base_url="http://h") as c:
+        await c.post("/v1/chat/completions",
+                     headers={"X-HIVI-Internal": "memory", "X-HIVI-HAIE-Skip": "1"},
+                     json={"model": "m", "messages": [{"role": "user", "content": "facts?"}]})
+        await c.post("/memory/v1/chat/completions",
+                     json={"model": "m", "messages": [{"role": "user", "content": "retain"}]})
+    assert [b["id_slot"] for b in seen] == [1, 1]
+
+
+async def test_colibri_requests_carry_no_slot(store, llama_ready, monkeypatch):
+    monkeypatch.setattr(server.STATE, "engine", "colibri")
+    async with RealClient(transport=httpx.ASGITransport(app=server.app), base_url="http://h") as c:
+        await c.post("/v1/chat/completions", headers=HEADERS, json={
+            "model": "m", "stream": True, "messages": [{"role": "user", "content": "hey"}]})
+    assert "id_slot" not in llama_ready["chat"][0]
+
+
+def test_a_client_slot_is_kept():
+    raw = json.dumps({"id_slot": 3, "messages": []}).encode()
+    assert json.loads(server._with_slot(raw, 0))["id_slot"] == 3

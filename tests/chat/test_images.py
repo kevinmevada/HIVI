@@ -59,7 +59,9 @@ _FAKE_SERVER = textwrap.dedent('''\
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             if self.path == "/sdcpp/v1/img_gen":
-                jid = "job_" + uuid.uuid4().hex[:8]; jobs[jid] = {"status": "queued", "result": None, "error": None}
+                if log:
+                    open(log, "a").write("BODY " + json.dumps(body) + "\\n")
+                jid = "job_"+ uuid.uuid4().hex[:8]; jobs[jid] = {"status": "queued", "result": None, "error": None}
                 threading.Thread(target=work, args=(jid, body), daemon=True).start()
                 return self.send(202, {"id": jid, "status": "queued"})
             if self.path.endswith("/cancel"):
@@ -180,6 +182,28 @@ def test_command_uses_profile_and_supported_speed_flags(image_setup, tmp_path):
     older = {"--cfg-scale", "--sampling-method", "--diffusion-fa", "--offload-to-cpu", "--vae-tiling"}
     old = image_gen.build_command(s, job, tmp_path / "o.png", supported=older)
     assert "--diffusion-fa" in old and "--offload-to-cpu" in old and "--sigmas" not in old
+
+
+def test_few_step_lora_profile(tmp_path, monkeypatch):
+    monkeypatch.setattr(image_gen, "config_file", lambda: tmp_path / "none.yaml")
+    base = tmp_path / "qwen-image-2.1-step90000-Q4_K_M.gguf"
+    p = image_gen.profile_for(base, tmp_path / "chatrlabs-omni-turbo-8step-fp32.safetensors")
+    assert (p.steps, p.cfg_scale, p.sigmas) == (8, 1.0, None)
+    assert image_gen.profile_for(base, tmp_path / "x-4step.safetensors").steps == 4
+    assert image_gen.profile_for(base).steps == 20               # no LoRA: base model settings
+
+
+def test_lora_from_config_reaches_the_command(image_setup, tmp_path):
+    lora = tmp_path / "loras" / "omni-turbo-8step.safetensors"
+    lora.parent.mkdir()
+    lora.write_bytes(b"x")
+    (tmp_path / "image.yaml").write_text(
+        f"lora: '{lora.as_posix()}'\nlora_strength: 0.8\n", encoding="utf-8")
+    s = image_gen.discover()
+    cmd = image_gen.build_command(s, image_gen.new_job("a cat", width=1024, height=1024),
+                                  tmp_path / "o.png")
+    assert cmd[cmd.index("--lora-model-dir") + 1] == str(lora.parent)
+    assert cmd[cmd.index("--prompt") + 1] == "a cat<lora:omni-turbo-8step:0.8>"
 
 
 def test_extra_args_win_over_defaults(image_setup, tmp_path):
@@ -396,6 +420,26 @@ def test_server_mode_keeps_weights_loaded_between_pictures(image_setup, tmp_path
     assert data.startswith(b"\x89PNG") and b"a cat" in data
     image_server.SERVER.stop()
     assert not image_server.SERVER.alive()
+
+
+@pytest.mark.server
+def test_server_mode_sends_lora_as_a_field(image_setup, tmp_path, monkeypatch):
+    lora = tmp_path / "loras" / "omni-turbo-8step.safetensors"
+    lora.parent.mkdir()
+    lora.write_bytes(b"x")
+    (tmp_path / "image.yaml").write_text(f"lora: '{lora.as_posix()}'\n", encoding="utf-8")
+    args = tmp_path / "args.txt"
+    monkeypatch.setenv("FAKE_SD_ARGS", str(args))
+    job = image_gen.new_job("a fox", width=1024, height=1024)
+    image_gen.run_job(job)
+    assert job.state == "done", job.error
+    lines = args.read_text().splitlines()
+    assert f"--lora-model-dir {lora.parent}" in next(x for x in lines if x.startswith("SERVER "))
+    body = json.loads(next(x for x in lines if x.startswith("BODY "))[5:])
+    # sd-server ignores <lora:…> tags in the prompt
+    assert body["prompt"] == "a fox" and "<lora" not in body["prompt"]
+    assert body["lora"] == [{"path": lora.name, "multiplier": 1.0, "is_high_noise": False}]
+    image_server.SERVER.stop()
 
 
 @pytest.mark.server

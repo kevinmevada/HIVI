@@ -146,11 +146,7 @@ class AuxService:
                 self.kind, model, llama=llama, port=self.port, threads=_aux_threads()
             )
             log = runtime._log_dir() / f"hivi_aux_{self.kind}.log"
-            logf = log.open("w", encoding="utf-8")
-            self.proc = subprocess.Popen(
-                args, stdout=logf, stderr=subprocess.STDOUT, cwd=str(llama.parent),
-                **runtime._popen_kwargs(),
-            )
+            self.proc = runtime.spawn_logged(args, cwd=llama.parent, log=log)
             self.model = model
             self.log_path = str(log)
             self.status = "starting"

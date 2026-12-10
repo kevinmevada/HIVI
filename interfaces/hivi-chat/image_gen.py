@@ -189,6 +189,19 @@ class Setup:
     extra_args: list[str]
     needs_text_encoder: bool
     unload_chat: bool
+    # Optional LoRA on top of the model (configs/image.yaml: lora, lora_strength),
+    # e.g. a few-step Turbo LoRA. sd.cpp loads it from a <lora:name:strength> tag.
+    lora: Path | None = None
+    lora_strength: float = 1.0
+
+    @property
+    def lora_tag(self) -> str:
+        if not self.lora:
+            return ""
+        return f"<lora:{self.lora.stem}:{self.lora_strength:g}>"
+
+    def prompt_with_lora(self, prompt: str) -> str:
+        return f"{prompt}{self.lora_tag}"
 
     @property
     def ready(self) -> bool:
@@ -218,9 +231,19 @@ def discover() -> Setup:
     unload = cfg.get("unload_chat_model")
     if unload is None:
         unload = os.environ.get("HIVI_IMAGE_UNLOAD_CHAT", "1") not in ("0", "false", "no")
+    lora = None
+    for cand in (cfg.get("lora"), os.environ.get("HIVI_IMAGE_LORA")):
+        if cand and Path(cand).is_file():
+            lora = Path(cand)
+            break
+    try:
+        strength = float(cfg.get("lora_strength", 1.0))
+    except (TypeError, ValueError):
+        strength = 1.0
     return Setup(cli=_find_cli(root), model=model, text_encoder=_find_text_encoder(root),
                  vae=_find_vae(root), root=root, extra_args=extra_args,
-                 needs_text_encoder=needs_te, unload_chat=bool(unload))
+                 needs_text_encoder=needs_te, unload_chat=bool(unload),
+                 lora=lora, lora_strength=strength)
 
 
 @dataclass(frozen=True)
@@ -233,11 +256,23 @@ class Profile:
     size: tuple[int, int]
 
 
-def profile_for(model: Path | None) -> Profile:
-    """Recommended settings for the model family (configs/image.yaml can override)."""
+_FEW_STEP_LORA = re.compile(r"turbo|lightning|(\d+)[-_]?steps?", re.IGNORECASE)
+
+
+def profile_for(model: Path | None, lora: Path | None = None) -> Profile:
+    """Recommended settings for the model family (configs/image.yaml can override).
+
+    A few-step LoRA (name says turbo / lightning / "8step") turns a base model into
+    a few-step one: its step count (8 unless the name says) at CFG 1, on the base
+    model's own sigma schedule (ChatR Omni's Turbo LoRA was distilled for that)."""
     n = model.name.lower() if model else ""
     qwen21 = re.search(r"qwen[-_]?image[-_]?2[._]?1", n)
-    if qwen21 and "turbo" in n:
+    few = _FEW_STEP_LORA.search(lora.name) if lora else None
+    if few and "turbo" not in n:
+        steps = int(few.group(1)) if few.group(1) else 8
+        p = Profile("Qwen-Image 2.1 + Turbo LoRA" if qwen21 else "Model + few-step LoRA",
+                    steps, 1.0, "euler", None, (1024, 1024))
+    elif qwen21 and "turbo" in n:
         p = Profile("Qwen-Image 2.1 Turbo", 8, 1.0, "euler", "qwen-image-2.1-turbo", (1024, 1024))
     elif qwen21:
         p = Profile("Qwen-Image 2.1", 20, 6.0, "euler", None, (1024, 1024))
@@ -348,7 +383,7 @@ def valid_size(width: int, height: int) -> bool:
 
 def status() -> dict[str, Any]:
     s = discover()
-    prof = profile_for(s.model)
+    prof = profile_for(s.model, s.lora)
     return {
         "ready": s.ready,
         "missing": s.missing(),
@@ -357,6 +392,7 @@ def status() -> dict[str, Any]:
         "model_path": str(s.model) if s.model else None,
         "text_encoder": s.text_encoder.name if s.text_encoder else None,
         "vae": s.vae.name if s.vae else None,
+        "lora": s.lora.name if s.lora else None,
         "root": str(s.root),
         "config": str(config_file()),
         "unload_chat_model": s.unload_chat,
@@ -561,12 +597,15 @@ def _parse_progress(line: str, job: Job) -> None:
 
 def build_command(setup: Setup, job: Job, output: Path, *, supported: set[str] | None = None,
                   low_vram: bool = False) -> list[str]:
-    prof = profile_for(setup.model)
+    prof = profile_for(setup.model, setup.lora)
     supported = cli_flags(setup.cli) if supported is None else supported
     given = {a.split("=", 1)[0] for a in setup.extra_args if a.startswith("-")}
-    cmd = [str(setup.cli), "--diffusion-model", str(setup.model), "--prompt", job.prompt_used or job.prompt,
+    cmd = [str(setup.cli), "--diffusion-model", str(setup.model),
+           "--prompt", setup.prompt_with_lora(job.prompt_used or job.prompt),
            "--output", str(output), "--width", str(job.width), "--height", str(job.height),
            "--steps", str(job.steps)]
+    if setup.lora:
+        cmd += ["--lora-model-dir", str(setup.lora.parent)]
     if setup.text_encoder:
         cmd += ["--llm", str(setup.text_encoder)]
     if setup.vae:
@@ -667,7 +706,7 @@ def run_job(job: Job, *, timeout_s: float | None = None, use_server: bool | None
             job._set("failed", "Not set up", 0)
             job.finished_at = time.time()
             return
-        job.profile = profile_for(setup.model).name
+        job.profile = profile_for(setup.model, setup.lora).name
         if use_server is None:
             use_server = (image_server.enabled() and image_server.server_binary(setup) is not None
                           and time.time() >= image_server.SERVER.broken_until)
@@ -745,7 +784,8 @@ def _write_sidecar(output: Path, job: Job, setup: Setup) -> None:
 def new_job(prompt: str, *, width: int, height: int, steps: int | None = None, seed: int | None = None,
             aspect: str = "") -> Job:
     if steps is None:
-        steps = profile_for(discover().model).steps
+        d = discover()
+        steps = profile_for(d.model, d.lora).steps
     if seed is None:
         seed = random.randint(1, 2**31 - 1)   # sd-cli's default is a fixed 42: every Regenerate looked the same
     job = Job(id=uuid.uuid4().hex[:16], prompt=prompt, width=width, height=height, steps=steps, seed=seed,

@@ -36,16 +36,32 @@ MIN_COLIBRI_VERSION = (2, 1, 0)
 SWITCH_LOCK = threading.Lock()
 
 
+def _physical_cores() -> int:
+    ps = _psutil()
+    if ps is not None:
+        try:
+            n = ps.cpu_count(logical=False)
+            if n:
+                return int(n)
+        except Exception:
+            pass
+    return os.cpu_count() or 8
+
+
 def _cpu_threads() -> int:
-    # HIVI_THREADS wins. On hybrid Intel CPUs (P + E cores) llama.cpp is usually
-    # fastest with threads = number of P-cores; E-cores stall the sync points of
-    # MoE expert eval on CPU. Measure with scripts/bench_threads.ps1.
+    """llama.cpp threads: every physical core but two (left for the UI and OS).
+
+    HIVI_THREADS wins. Physical, not logical: a hyper-threaded sibling slows the
+    matrix kernels down. The old rule capped this at 16 on the theory that E-cores
+    stall MoE expert eval; measured on a Core Ultra 9 275HX (8 P + 16 E, no HT)
+    with Qwen3.6-35B-A3B experts on the CPU (llama-bench, 2026-12-10):
+    16 threads 33.8 tok/s / pp 143, 20 → 38.1 / 192, 22 → 40.1 / 224,
+    24 → 37.9 / 238. Re-measure with scripts/bench_threads.ps1.
+    """
     env = os.environ.get("HIVI_THREADS", "").strip()
     if env.isdigit() and int(env) > 0:
         return int(env)
-    n = os.cpu_count() or 8
-    # Leave a couple cores for UI / OS; MoE expert eval is CPU-heavy.
-    return max(4, min(16, n - 2))
+    return max(4, _physical_cores() - 2)
 
 
 def _log_dir() -> Path:
@@ -447,14 +463,47 @@ def _wait_ready(seconds: float = READY_TIMEOUT_S) -> bool:
 # Command lines (pure functions — unit tested)
 # --------------------------------------------------------------------------- #
 
+def is_moe(model: ModelEntry) -> bool:
+    """Mixture-of-experts model: from the file's own expert count when known,
+    else from its name (facts are read in the background on first sight)."""
+    if int(getattr(model, "experts", 0) or 0) > 0:
+        return True
+    text = f"{getattr(model, 'path', '')} {getattr(model, 'id', '')}".lower()
+    return any(m in text for m in _MOE_MARKERS)
+
+
+# Micro-batch for prompt reading. --fit sizes the GPU part of the model around
+# it, so this is a speed choice, not a memory risk. Measured on RTX 5060 8 GB +
+# Core Ultra 9 275HX, llama.cpp b13146, ~800-token prompt, prompt tok/s at
+# ub 512 → 1024 (generation speed unchanged within noise) (2026-12-10):
+#   Qwen4-35B-A3B Q6_K (MoE, experts in RAM)  154 → 385   (2048: 343)
+#   GPT-OSS-20B Q8_0 (MoE)                     249 → 310
+#   Nemotron 3.5 Bolt E4B Q4_K_M (dense, GPU) 4511 → 5024
+# HIVI_UBATCH overrides it (lower it if a model no longer fits).
+DEFAULT_UBATCH = "1024"
+
+
 def _ubatch() -> str:
     v = os.environ.get("HIVI_UBATCH", "").strip()
-    return v if v.isdigit() and 64 <= int(v) <= 2048 else "512"
+    return v if v.isdigit() and 64 <= int(v) <= 2048 else DEFAULT_UBATCH
 
 
 def _fit_target_mib() -> str:
     v = os.environ.get("HIVI_FIT_TARGET_MIB", "").strip()
     return v if v.isdigit() and int(v) >= 128 else "512"
+
+
+LLAMA_SLOTS = 2
+CHAT_SLOT = 0        # chat, agents, read-ahead: the conversation's cache lives here
+BACKGROUND_SLOT = 1  # memory learning and Hindsight calls
+
+
+def slot_for(background: bool) -> int | None:
+    """llama.cpp slot a request should use (``id_slot``), or None to leave it out
+    (Colibrì and other engines have no slots)."""
+    if STATE.engine != "llama" or STATE.status != "ready":
+        return None
+    return BACKGROUND_SLOT if background else CHAT_SLOT
 
 
 def _set_ctx(args: list[str], ctx: int) -> None:
@@ -491,8 +540,7 @@ def context_for(model: ModelEntry) -> int:
     if env:
         return env
     path = getattr(model, "path", "")
-    text = f"{path} {getattr(model, 'id', '')}".lower()
-    want = MOE_CTX if any(m in text for m in _MOE_MARKERS) else DEFAULT_CTX
+    want = MOE_CTX if is_moe(model) else DEFAULT_CTX
     trained = gguf_context.trained_context(path)
     if trained and trained >= 2048:
         return min(want, trained)
@@ -506,11 +554,17 @@ def build_llama_args(model: ModelEntry, *, llama: Path, threads: int) -> list[st
         "--host", BACKEND_HOST,
         "--port", str(BACKEND_PORT),
         "-c", str(context_for(model)),
-        "-np", "1",
+        # Two slots over one shared KV pool (same memory as one slot; either slot
+        # may use the whole window). Chat stays in slot 0 and background work
+        # (memory learning, Hindsight) in slot 1, so a background call never
+        # evicts the conversation the next message continues (that cost a full
+        # re-read of the chat, often many seconds, after every reply).
+        "-np", str(LLAMA_SLOTS),
+        "--kv-unified",
         "-t", str(threads),
         "-tb", str(threads),
         # Prompt reading speed: bigger batches read a long paste several times
-        # faster (llama.cpp's own defaults). HIVI_UBATCH lowers it if VRAM is tight.
+        # faster (see DEFAULT_UBATCH). HIVI_UBATCH lowers it if VRAM is tight.
         "-b", "2048",
         "-ub", _ubatch(),
         "--fit", "on",
@@ -623,23 +677,23 @@ def ensure_colibri(model: ModelEntry) -> Path:
     return colibri
 
 
+def spawn_logged(args: list[str], *, cwd: Path, log: Path) -> subprocess.Popen:
+    """Start a backend writing to ``log``. The child gets its own copy of the file
+    handle, so ours is closed at once: keeping it leaked one handle (and kept the
+    log locked on Windows) on every model switch."""
+    with log.open("w", encoding="utf-8") as logf:
+        return subprocess.Popen(
+            args, stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            cwd=str(cwd), **_popen_kwargs()
+        )
+
+
 def _launch(args: list[str], *, cwd: Path, log: Path, engine: str, model: ModelEntry) -> None:
-    logf = log.open("w", encoding="utf-8")
-    proc = subprocess.Popen(
-        args, stdout=logf, stderr=subprocess.STDOUT, cwd=str(cwd), **_popen_kwargs()
-    )
-    STATE.proc = proc
-    STATE.pid = proc.pid
-    STATE.log_path = str(log)
-    STATE.engine = engine
-    _write_pidfile(proc.pid, engine, model.id)
+    _launch_raw(args, cwd=cwd, log=log, engine=engine, tag=model.id)
 
 
 def _launch_raw(args: list[str], *, cwd: Path, log: Path, engine: str, tag: str) -> None:
-    logf = log.open("w", encoding="utf-8")
-    proc = subprocess.Popen(
-        args, stdout=logf, stderr=subprocess.STDOUT, cwd=str(cwd), **_popen_kwargs()
-    )
+    proc = spawn_logged(args, cwd=cwd, log=log)
     STATE.proc = proc
     STATE.pid = proc.pid
     STATE.log_path = str(log)

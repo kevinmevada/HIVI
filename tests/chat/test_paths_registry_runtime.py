@@ -125,11 +125,11 @@ def test_gpt_oss_stays_on_llama(models_dir: Path):
 # ---- runtime command lines ------------------------------------------------
 
 def _entry(path: str, *, projector: str | None = None, mid: str = "m",
-           uncensored: bool = False) -> registry.ModelEntry:
+           uncensored: bool = False, experts: int = 0) -> registry.ModelEntry:
     return registry.ModelEntry(
         id=mid, name="x", path=path, quant="Q4_K_M", params="?", size_gb=1.0,
         engine="llama", engine_reason="", vision_projector_path=projector,
-        uncensored=uncensored,
+        uncensored=uncensored, experts=experts,
     )
 
 
@@ -191,9 +191,11 @@ def test_context_for_one_source_with_env_overrides(monkeypatch):
     moe = _entry("/m/Qwen3-Coder-30B-A3B.gguf")
     assert runtime.context_for(dense) == runtime.DEFAULT_CTX
     assert runtime.context_for(moe) == runtime.MOE_CTX
+    # MoE known from the file's own expert count, whatever the name says
+    assert runtime.context_for(_entry("/m/mystery-model.gguf", experts=256)) == runtime.MOE_CTX
     args = runtime.build_llama_args(dense, llama=Path("llama-server"), threads=8)
     assert args[args.index("-c") + 1] == str(runtime.context_for(dense))
-    assert args[args.index("-b") + 1] == "2048" and args[args.index("-ub") + 1] == "512"
+    assert args[args.index("-b") + 1] == "2048" and args[args.index("-ub") + 1] == "1024"
     monkeypatch.setenv("HIVI_CTX", "32768")
     assert runtime.context_for(dense) == 32768
     monkeypatch.setenv("HIVI_CTX", "999")       # below the floor

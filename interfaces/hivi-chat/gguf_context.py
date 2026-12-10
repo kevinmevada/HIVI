@@ -112,7 +112,8 @@ def trained_context(path: str | Path | None) -> int | None:
 _INFO_LOCK = threading.Lock()
 _INFO: dict[str, dict] = {}
 _INFO_LOADED = False
-_INFO_VERSION = 1
+# 2: per-layer embedding tables no longer counted as parameters. 3: template efforts
+_INFO_VERSION = 3
 _SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 
 
@@ -191,6 +192,11 @@ def read_file_facts(path: str | Path) -> dict:
             for _ in range(dims):
                 count *= _read_u64(fh)
             fh.seek(4 + 8, 1)          # type, offset
+            if "per_layer_token_embd" in name:
+                # Qwen4's per-layer n-gram table (~20B entries): a lookup that
+                # llama.cpp leaves on disk, not compute. Counting it labelled
+                # Qwen4-35B-A3B "56B · 24B active".
+                continue
             total += count
             if "_exps" in name or ".experts." in name:
                 experts += count
@@ -220,6 +226,20 @@ def thinking_kind(template: str | None) -> str:
     if "<think>" in t:
         return "always"
     return "none"
+
+
+_EFFORT_LIST = re.compile(r"reasoning_effort\s+not\s+in\s*[\(\[]([^\)\]]*)[\)\]]")
+
+
+def reasoning_efforts(template: str | None) -> list[str] | None:
+    """The reasoning_effort values a chat template accepts, when it says so
+    (Qwen4: ``reasoning_effort not in ('xhigh', 'high', 'low', 'off')`` raises).
+    None when the template does not restrict them."""
+    m = _EFFORT_LIST.search(template or "")
+    if not m:
+        return None
+    vals = re.findall(r"['\"]([A-Za-z_-]+)['\"]", m.group(1))
+    return vals or None
 
 
 def model_facts(path: str | Path) -> dict | None:
@@ -258,6 +278,7 @@ def model_facts(path: str | Path) -> dict | None:
             "trained_ctx": int(head.get("arch.context_length") or 0) or None,
             "size_label": head.get("general.size_label") or "",
             "thinking": thinking_kind(head.get("tokenizer.chat_template")),
+            "efforts": reasoning_efforts(head.get("tokenizer.chat_template")),
         }
     with _INFO_LOCK:
         _INFO[str(p)] = {"stamp": stamp, "facts": facts}

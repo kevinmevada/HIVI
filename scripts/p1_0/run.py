@@ -767,10 +767,10 @@ def write_reports(env: dict, records: list[dict], tools: dict, legacy: dict) -> 
     (OUT / "P1_0_INTEGRITY_REPORT.md").write_text(
         "\n".join(
             [
-                f"# P1.0 Integrity Report",
-                f"",
+                "# P1.0 Integrity Report",
+                "",
                 f"Audit UTC: {stamp}",
-                f"",
+                "",
                 md_table(
                     ["Model ID", "Location", "Integrity", "Completeness", "Notes"],
                     [

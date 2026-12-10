@@ -49,6 +49,7 @@ class ModelEntry:
     experts_used: int = 0
     trained_ctx: int | None = None
     thinking: str = "unknown"      # "toggle" | "effort" | "always" | "none" | "unknown"
+    efforts: list[str] | None = None  # reasoning_effort values the template accepts
     auto_engine: str = ""          # what HIVI would pick without a pin
     pinned: str | None = None      # "llama" | "colibri" when the user pinned an engine
     facts_pending: bool = False    # real sizes still being read in the background
@@ -309,6 +310,7 @@ def _scan_models_uncached(models_dir: Path) -> list[ModelEntry]:
                 experts_used=int(facts.get("experts_used") or 0),
                 trained_ctx=facts.get("trained_ctx"),
                 thinking=facts.get("thinking") or ("unknown" if not known else "none"),
+                efforts=facts.get("efforts"),
                 auto_engine=auto_engine,
                 pinned=pin if pin in ("llama", "colibri") else None,
                 facts_pending=not known,

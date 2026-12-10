@@ -1,6 +1,12 @@
 # Local image generation (stable-diffusion.cpp).
 cli: "C:/Users/mevad/Desktop/HIVI/Models/Image/sd-master-532d2c1-bin-win-cuda12-x64/sd-cli.exe"
-model: "C:/Users/mevad/Desktop/HIVI/Models/Image/qwen-image-2.1-turbo-Q4_K_M.gguf"
+# ChatR Labs Uncensored Omni (Qwen-Image 2.1 base) + its 8-step Turbo LoRA:
+# 8 steps, CFG 1, the base sigma schedule (set from the LoRA's name).
+model: "C:/Users/mevad/Desktop/HIVI/Models/Image/omni/qwen-image-2.1-step90000-Q4_K_M.gguf"
+lora: "C:/Users/mevad/Desktop/HIVI/Models/Image/omni/loras/chatrlabs-omni-turbo-8step-fp32.safetensors"
+lora_strength: 1.0
+# Previous model (8-step Turbo, no LoRA): uncomment it and comment out model + lora above.
+# model: "C:/Users/mevad/Desktop/HIVI/Models/Image/qwen-image-2.1-turbo-Q4_K_M.gguf"
 text_encoder: "C:/Users/mevad/Desktop/HIVI/Models/Image/text_encoders/Qwen3VL-8B-Instruct-Q4_K_M.gguf"
 vae: "C:/Users/mevad/Desktop/HIVI/Models/Image/qwen_image_2.1_vae_bf16.safetensors"
 

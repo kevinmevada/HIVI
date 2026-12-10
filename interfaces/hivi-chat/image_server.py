@@ -90,10 +90,12 @@ class ImageServer:
                     pass
 
     def command(self, setup: image_gen.Setup, binary: Path, port: int, *, low_vram: bool) -> list[str]:
-        prof = image_gen.profile_for(setup.model)
+        prof = image_gen.profile_for(setup.model, setup.lora)
         supported = image_gen.cli_flags(binary)
         cmd = [str(binary), "--listen-ip", "127.0.0.1", "--listen-port", str(port),
                "--diffusion-model", str(setup.model)]
+        if setup.lora:
+            cmd += ["--lora-model-dir", str(setup.lora.parent)]   # each request names it
         if setup.text_encoder:
             cmd += ["--llm", str(setup.text_encoder)]
         if setup.vae:
@@ -115,7 +117,8 @@ class ImageServer:
         binary = server_binary(setup)
         if binary is None:
             raise RuntimeError("sd-server not found next to sd-cli")
-        key = (str(setup.model), str(setup.text_encoder), str(setup.vae), tuple(setup.extra_args), low_vram)
+        key = (str(setup.model), str(setup.text_encoder), str(setup.vae), str(setup.lora),
+               tuple(setup.extra_args), low_vram)
         with self._lock:
             if self.alive() and self.key == key and self.port:
                 return f"http://127.0.0.1:{self.port}"
@@ -187,8 +190,10 @@ class ImageServer:
     def render(self, setup: image_gen.Setup, job: image_gen.Job, output: Path, *, low_vram: bool,
                timeout_s: float) -> None:
         base = self.ensure(setup, job, low_vram=low_vram)
-        prof = image_gen.profile_for(setup.model)
+        prof = image_gen.profile_for(setup.model, setup.lora)
         body: dict[str, Any] = {
+            # sd-server ignores <lora:…> prompt tags: LoRAs go in the "lora" field,
+            # by file name inside --lora-model-dir.
             "prompt": job.prompt_used or job.prompt,
             "negative_prompt": "",
             "width": job.width,
@@ -202,6 +207,9 @@ class ImageServer:
             },
             "output_format": "png",
         }
+        if setup.lora:
+            body["lora"] = [{"path": setup.lora.name, "multiplier": setup.lora_strength,
+                             "is_high_noise": False}]
         self.current = job
         job.timings["_t_submit"] = time.time()
         warm = bool(job.timings.get("_server_warm"))

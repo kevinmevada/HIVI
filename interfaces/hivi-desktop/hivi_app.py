@@ -206,22 +206,23 @@ def stop_stale_hivi() -> None:
 
 
 def start_server() -> subprocess.Popen:
-    logf = open(server_log_path(), "a", encoding="utf-8", errors="replace")  # noqa: SIM115
-    logf.write(f"\n=== HIVI desktop start {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
-    logf.flush()
     flags = (subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP) if IS_WIN else 0
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
     cmd = [python_exe(), str(CHAT_DIR / "server.py"), "--host", HOST, "--port", str(PORT)]
     log.info("starting: %s", " ".join(cmd))
-    return subprocess.Popen(
-        cmd,
-        cwd=str(CHAT_DIR),
-        stdout=logf,
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-        creationflags=flags,
-        env=env,
-    )
+    # The server inherits its own copy of the log handle; ours closes at once.
+    with open(server_log_path(), "a", encoding="utf-8", errors="replace") as logf:
+        logf.write(f"\n=== HIVI desktop start {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+        logf.flush()
+        return subprocess.Popen(
+            cmd,
+            cwd=str(CHAT_DIR),
+            stdout=logf,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            creationflags=flags,
+            env=env,
+        )
 
 
 def wait_ready(

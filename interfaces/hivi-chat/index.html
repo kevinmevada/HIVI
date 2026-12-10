@@ -4432,6 +4432,36 @@
         body: JSON.stringify(payload),
       }).catch(() => { });
     }
+    // Warm-up after a load: the first message used to read HIVI's whole system
+    // prompt cold, and page the model's CPU-side weights in from disk on the way
+    // (27 s before "hey" was answered on a 35B MoE). Read it now, while nobody is
+    // waiting: the first reply then only reads the user's words.
+    let warmedKey = "";
+    let warmRetry = null;
+    function warmAfterLoad(s) {
+      if (s.status !== "ready" || !s.model_id || !engineIsLlama()) return;
+      const key = `${s.model_id}|${s.pid}|${JSON.stringify(s.timings || {})}`;
+      if (key === warmedKey) return;
+      if (generating) { warmedKey = key; return; }   // the real message is warming it
+      if (busy) {                                    // still settling after the load
+        clearTimeout(warmRetry);
+        warmRetry = setTimeout(() => warmAfterLoad(s), 1000);
+        return;
+      }
+      warmedKey = key;
+      const payload = {
+        model: openaiModelId,
+        messages: [{ role: "system", content: SYSTEM }, ...messages, { role: "user", content: "" }],
+        stream: true,
+        stream_options: { include_usage: true },
+        reasoning_effort: "low",
+      };
+      fetch("/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...chatHeaders(), "X-HIVI-Prefill": "1" },
+        body: JSON.stringify(payload),
+      }).catch(() => { });
+    }
     function fmtMs(ms) {
       return ms >= 1000 ? (ms / 1000).toFixed(1) + " s" : Math.round(ms) + " ms";
     }
@@ -5009,6 +5039,7 @@
           }
         }
         if (s.status === "ready" || s.healthy) await refreshOpenAIModel();
+        warmAfterLoad(s);
         if (/^(paused|drawing|loading)$/.test(s.status) && !quickStatus) {
           quickStatus = setTimeout(() => { quickStatus = null; refreshStatus(); }, 2000);
         }

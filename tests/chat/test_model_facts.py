@@ -82,6 +82,16 @@ def test_moe_model_shows_active_share(tmp_path):
     assert gguf_context.params_label(facts) == "34B · 4B active"
 
 
+def test_per_layer_embedding_table_is_not_counted(tmp_path):
+    # Qwen4 ships a huge per-layer n-gram lookup table that stays on disk; it is
+    # not model compute and made Qwen4-35B-A3B show as "56B · 24B active".
+    ple = [("per_layer_token_embd.weight", (100_000, 200_000))]   # 20B entries
+    f = write_gguf(tmp_path / "Qwen4-35B-A3B.gguf", arch="qwen4exp", ctx=262144,
+                   template=QWEN3_TEMPLATE, tensors=moe_35b_a3b() + ple, experts=(128, 8))
+    facts = gguf_context.model_facts(f)
+    assert gguf_context.params_label(facts) == "34B · 4B active"
+
+
 def test_split_models_add_up_all_parts(tmp_path):
     t = dense_8b()
     a = write_gguf(tmp_path / "big-00001-of-00002.gguf", template=QWEN3_TEMPLATE, tensors=t[:20])

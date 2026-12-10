@@ -56,3 +56,33 @@ def apply_params_to_body(
             )
 
     return out
+
+
+def consistent_thinking(body: dict[str, Any], *, toggle: bool,
+                        efforts: list[str] | None) -> dict[str, Any]:
+    """Make a llama.cpp request's thinking fields agree with each other and with
+    what the model's chat template accepts. Changes ``body`` in place.
+
+    HAIE, the UI, memory learning and the context fitter each set
+    ``enable_thinking`` / ``reasoning_effort`` on their own. Most templates ignore
+    a mismatch; strict ones (Qwen4) raise "Conflicting thinking settings" or
+    "Unexpected reasoning effort" and the whole reply fails with a 500.
+
+    toggle: the template has an ``enable_thinking`` switch (gguf_context.thinking_kind).
+    efforts: the effort values the template accepts, when it lists them.
+    """
+    effort = body.get("reasoning_effort")
+    if effort is None:
+        return body
+    if toggle:
+        kwargs = body.get("chat_template_kwargs")
+        think = kwargs.get("enable_thinking") if isinstance(kwargs, dict) else None
+        if not isinstance(think, bool):
+            think = body.get("enable_thinking") if isinstance(body.get("enable_thinking"), bool) else None
+        # The on/off switch is the real decision; the effort only tunes thinking that is on.
+        if think is False or (think is True and effort in ("off", "none")):
+            body.pop("reasoning_effort", None)
+            return body
+    if efforts and effort not in efforts:
+        body.pop("reasoning_effort", None)   # the template's own default applies
+    return body
