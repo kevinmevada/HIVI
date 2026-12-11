@@ -1920,6 +1920,13 @@ async def _prefill(raw: bytes, ctx: dict[str, Any], request: Request) -> Respons
     memory_engine.EXTRACTOR.cancel()   # the GPU is better spent reading
     if ctx["hivi_chat"]:
         body, _ = await _prepare_chat(body, ctx, note=False)
+    # Same HAIE pass as the real message. Templates like Qwen4 write the thinking
+    # switch and effort at the very top of the prompt: a read-ahead with other
+    # thinking fields than the message that follows is a different prompt, and
+    # llama.cpp then re-reads the whole chat for that message (measured: 0 of 412
+    # tokens reused, 5.6 s instead of 0.4 s to the first token).
+    adapted, _ = await asyncio.to_thread(_adapt_chat_body, json.dumps(body).encode("utf-8"))
+    body = json.loads(adapted)
     fit = context_budget.fit_request(body, STATE.context_size)
     if fit is None or fit.too_long:
         return Response(status_code=204, headers={"X-HIVI-Prefill": "skipped"})

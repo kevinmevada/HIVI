@@ -16,6 +16,7 @@ from fastapi.responses import Response
 from haie import plan_request
 
 RealClient = httpx.AsyncClient   # the tests patch httpx.AsyncClient for the backend
+REAL_ADAPT = server._adapt_chat_body   # llama_ready swaps HAIE for a pass-through
 CODE = "def handler(event):\n    raise ValueError('bad')\n" * 400
 LOG = "2026-11-18 ERROR worker failed, connection refused!!!\n" * 300
 
@@ -216,6 +217,25 @@ async def test_warm_up_after_load_is_the_first_message_minus_its_words(store, ll
     assert pre["messages"][0] == real["messages"][0]           # the expensive part, read once
     assert "Ayush" in pre["messages"][0]["content"]
     assert pre["id_slot"] == real["id_slot"] == runtime.CHAT_SLOT == 0
+
+
+async def test_warm_up_sends_the_real_message_thinking_fields(store, llama_ready, monkeypatch):
+    """Qwen4's template writes the thinking switch and effort at the top of the prompt.
+    A warm-up whose thinking fields differ from the message that follows is a different
+    prompt from token 0, and llama.cpp re-reads the whole chat for that message."""
+    monkeypatch.setattr(server, "_adapt_chat_body", REAL_ADAPT)
+    monkeypatch.setattr(server, "_current_is_uncensored", lambda: True)   # HAIE sets thinking
+    system = {"role": "system", "content": "You are HIVI."}
+    body = {"model": "m", "stream": True, "reasoning_effort": "low"}
+    async with RealClient(transport=httpx.ASGITransport(app=server.app), base_url="http://h") as c:
+        await c.post("/v1/chat/completions", headers={**HEADERS, "X-HIVI-Prefill": "1"},
+                     json={**body, "messages": [system, {"role": "user", "content": ""}]})
+        await c.post("/v1/chat/completions", headers=HEADERS,
+                     json={**body, "messages": [system, {"role": "user", "content": "hey"}]})
+    pre, real = llama_ready["prefill"][0], llama_ready["chat"][0]
+    keys = ("chat_template_kwargs", "enable_thinking", "reasoning_effort")
+    assert real.get("chat_template_kwargs") is not None
+    assert {k: pre.get(k) for k in keys} == {k: real.get(k) for k in keys}
 
 
 async def test_memory_learning_never_takes_the_chat_slot(store, llama_ready, monkeypatch):

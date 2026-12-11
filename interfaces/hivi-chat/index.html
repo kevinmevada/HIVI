@@ -4347,6 +4347,9 @@
         stream_options: { include_usage: true },
         reasoning_effort: "low",
       };
+      // Same thinking fields as the message that follows, or its prompt differs from the
+      // first token on (Qwen4 puts them at the top) and the read-ahead is thrown away.
+      applyThinkMode(payload, {});
       fetch("/v1/chat/completions", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...chatHeaders(), "X-HIVI-Prefill": "1" },
@@ -4377,6 +4380,9 @@
         stream_options: { include_usage: true },
         reasoning_effort: "low",
       };
+      // Same thinking fields as the message that follows, or its prompt differs from the
+      // first token on (Qwen4 puts them at the top) and the read-ahead is thrown away.
+      applyThinkMode(payload, {});
       fetch("/v1/chat/completions", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...chatHeaders(), "X-HIVI-Prefill": "1" },
@@ -5155,7 +5161,7 @@
         payload.chat_template_kwargs = { enable_thinking: false };
         payload.enable_thinking = false;
       }
-      adaptiveHint.textContent = "Choosing sampling settings…";
+      adaptiveHint.textContent = "Waiting for the model…";
 
 
       // Typewriter: network may dump big chunks; reveal at a readable pace,
