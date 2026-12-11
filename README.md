@@ -28,7 +28,8 @@ endpoint that other tools can call. Nothing leaves your machine.
 | HAIE planner | `interfaces/hivi-chat/haie/` | Classifies each message (coding, math, research, writing, chat...) with local rules and sets sampling parameters. An optional LLM classifier is off by default. |
 | Prompt router | `interfaces/hivi-chat/routing/` | Suggests a better-suited installed model; the UI shows a Switch / Dismiss hint and never switches on its own. |
 | Vision | registry + runtime + UI | A model with an `mmproj*.gguf` beside it loads in llama.cpp with `--mmproj`; the **Image** button is enabled only for those models. |
-| Image generation | `interfaces/hivi-chat/image_gen.py` | Local text-to-image through stable-diffusion.cpp (`sd-cli`). Unloads the chat model for the render and reloads it after. |
+| Image generation | `image_gen.py`, `image_server.py` | Local text-to-image through stable-diffusion.cpp, with an optional LoRA (e.g. a few-step Turbo LoRA). A persistent `sd-server` keeps the weights loaded between pictures (`sd-cli` is the fallback). The chat model is paused while you make images and comes back shortly after the last one. |
+| Fast replies | `server.py`, `runtime.py`, UI | The prompt is kept identical from turn to turn so llama.cpp reuses its cache. HIVI warms a model right after it loads and reads your message while you type, so on Send only the last few words are new: a 530-token message starts answering in about 0.45 s instead of 3.6–7.5 s (Qwen4 35B-A3B, RTX 5060 8 GB). Chat and background memory work use separate llama.cpp slots. |
 | Retrieval services | `interfaces/hivi-chat/aux_services.py` | Embedding (`:8081`) and reranker (`:8082`) `llama-server` side services, started on demand and stopped when idle. |
 | Personal memory | `personal_memory.py`, `memory_engine.py` | Local SQLite memory: remember/forget (English and Hinglish), automatic learning after replies, recall in later chats, undo, temporary chats, import/export. |
 | Chat history | `chat_history.py` | Chats saved to `data/memory/chats.db`; full-text search, pin, rename, delete, `Ctrl+Shift+H`. |
@@ -74,12 +75,15 @@ Engines are not committed to this repo. You still need a built `llama-server`
 | `HIVI_COLI` | `src/hivi/inference/colibri-LLM-main/c/coli` |
 | `HIVI_BACKEND_PORT` | `8080` |
 | `HIVI_HAIE_SEMANTIC` | off; `1` enables the extra LLM intent-classification call |
+| `HIVI_READ_AHEAD` | on; `0` stops reading drafts, attachments and warm-ups ahead of Send |
+| `HIVI_CTX`, `HIVI_UBATCH`, `HIVI_THREADS` | chosen per model; override the context window, prompt micro-batch and CPU threads |
 
 The full list (router limits, RAM reserve, side-service ports and timeouts) is in
 [`docs/BACKENDS.md`](docs/BACKENDS.md) and [`docs/MODEL_ROUTER.md`](docs/MODEL_ROUTER.md).
 
-**Image generation** is optional. Paths come from `configs/image.yaml`, otherwise
-HIVI searches `Models/Image`. The `configs/image.yaml` in this repo contains
+**Image generation** is optional. Paths come from `configs/image.yaml` (model, text
+encoder, VAE, optional `lora` / `lora_strength`, `server_mode`, `reload_delay_s`),
+otherwise HIVI searches `Models/Image`. The `configs/image.yaml` in this repo contains
 absolute paths from the author's machine; edit them or delete the file before use.
 
 ### Hindsight (optional)
@@ -161,4 +165,4 @@ implements the foundation and the first two stages. LaTeX sources are in
 
 ## License
 
-MIT, as declared in `pyproject.toml`.
+MIT, see [`LICENSE`](LICENSE).
