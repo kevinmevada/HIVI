@@ -243,8 +243,10 @@ async def test_prepare_chat_builds_prompt_with_memory_mood_and_recall(fresh_stor
     assert "Lakshya" in system and "Roommate is Ayush" in system
     # per-turn signals live in the newest message, so the system prompt can stay cached
     assert "beta42" not in system and "Right now:" not in system
-    assert turn.startswith("<hivi_context>") and "beta42" in turn and "Right now:" in turn
-    assert turn.endswith("pareshan hoon") and headers["X-HIVI-Recalled"] == "1"
+    # the user's words first (what the read-ahead already sent), then HIVI's note
+    assert turn.startswith("what should I do about module beta42, deadline kal hai pareshan hoon\n\n")
+    assert turn.endswith("</hivi_context>") and "Right now:" in turn
+    assert headers["X-HIVI-Recalled"] == "1"
     assert headers["X-HIVI-Mood"].startswith("stressed")
     assert headers["X-HIVI-Memory"] == "on"
     # temporary chat: nothing personal, nothing recalled

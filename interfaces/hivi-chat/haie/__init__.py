@@ -134,8 +134,12 @@ def plan_request(
     backend_base: str,
     model_id: str | None = None,
     uncensored: bool = False,
+    log: bool = True,
 ) -> tuple[dict[str, Any], PlanMeta]:
-    """Understand the turn and inject dynamic sampling params (client values win)."""
+    """Understand the turn and inject dynamic sampling params (client values win).
+
+    log=False keeps the turn out of the evaluation log (read-ahead of a draft the user
+    has not sent: drafts are never written to disk)."""
     user = extract_last_user(body)
     # Attached documents (pasted.py) are material, not the request: classify the
     # user's own words, and only fall back to the start of the material when the
@@ -216,6 +220,8 @@ def plan_request(
         classify_prompt_ms=classify_prompt_ms,
         classify_predicted_ms=classify_predicted_ms,
     )
+    if not log:
+        return adapted, meta
     try:
         log_plan(
             model_id=model_id,

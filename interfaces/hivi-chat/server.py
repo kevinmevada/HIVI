@@ -265,7 +265,7 @@ def _current_is_uncensored() -> bool:
     return is_uncensored(STATE.model_id)
 
 
-def _adapt_chat_body(raw: bytes) -> tuple[bytes, dict[str, str]]:
+def _adapt_chat_body(raw: bytes, *, log: bool = True) -> tuple[bytes, dict[str, str]]:
     # Blocking (may call the backend for semantic classify) — run via to_thread.
     """HAIE: fast-path or semantic classify, then inject dynamic sampling params."""
     extra: dict[str, str] = {}
@@ -281,6 +281,7 @@ def _adapt_chat_body(raw: bytes) -> tuple[bytes, dict[str, str]]:
         backend_base=BACKEND_BASE,
         model_id=STATE.model_id,
         uncensored=_current_is_uncensored(),
+        log=log,
     )
     extra = meta.to_headers()
     return json.dumps(adapted).encode("utf-8"), extra
@@ -1428,8 +1429,11 @@ def _chat_profile(chat_id: str | None, build: Callable[[], str]) -> str:
 
 
 def _with_turn_note(msgs: list[Any], note: str) -> list[Any]:
-    """Put the note into the newest user message: after any attached documents,
-    before the user's own words (so the documents keep their cached place)."""
+    """Put the note at the end of the newest user message, after the user's own words.
+
+    Everything before it (documents, then the words) is exactly what the read-ahead
+    sent while the user typed, so llama.cpp reuses all of it. The note depends on
+    the finished message (recall, mood) and can only be read after Send."""
     if not note or not msgs:
         return msgs
     for i in range(len(msgs) - 1, -1, -1):
@@ -1438,10 +1442,9 @@ def _with_turn_note(msgs: list[Any], note: str) -> list[Any]:
             continue
         c = m.get("content")
         if isinstance(c, str):
-            cut = pasted.block_end(c)
-            content: Any = f"{c[:cut]}{note}\n\n{c[cut:]}"
+            content: Any = f"{c}\n\n{note}" if c else note
         elif isinstance(c, list):
-            content = [{"type": "text", "text": note}, *c]
+            content = [*c, {"type": "text", "text": note}]
         else:
             return msgs
         out = list(msgs)
@@ -1896,28 +1899,109 @@ def _fit_context(raw: bytes, fill: bool = False,
     return json.dumps(body).encode("utf-8"), fit
 
 
-async def _prefill(raw: bytes, ctx: dict[str, Any], request: Request) -> Response:
-    """Read ahead: have llama.cpp read an attached document while the user types.
+# One read-ahead at a time. The UI holds back a newer draft until the last one is
+# answered and then sends only the latest, so a busy answer here loses nothing.
+_PREFILLING = False
 
-    The UI sends the conversation as it will be (history + the attachment, no
-    question yet) as soon as a long paste or file is attached. llama.cpp keeps what
-    it read in its prompt cache, so when the real message arrives only the question
-    is new and the answer starts almost at once. This is the local version of how
-    Claude feels instant on long input: the reading is already done.
+
+def _read_ahead_enabled() -> bool:
+    return os.environ.get("HIVI_READ_AHEAD", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+async def _prefill(raw: bytes, ctx: dict[str, Any], request: Request) -> Response:
+    """Read ahead: have llama.cpp read the message while the user is still writing it.
+
+    The UI sends the conversation as it will be once sent (history, any attachment,
+    and the words typed so far) after the user attaches something or pauses typing.
+    llama.cpp keeps what it read in its prompt cache, so when the real message
+    arrives only what changed since is new and the answer starts almost at once.
+    No reply is ever generated here (llama.cpp only reads: n_predict 0), the draft is
+    not logged or stored, and the read is skipped when another is still running.
 
     Always answers 204; best effort. Skipped when no llama.cpp model is ready, while
-    an image is drawing, or when it would not fit the window.
+    an image is drawing, when it would not fit the window, or when HIVI_READ_AHEAD=0.
     """
+    global _PREFILLING
+    if not _read_ahead_enabled():
+        return Response(status_code=204, headers={"X-HIVI-Prefill": "off"})
     if (STATE.engine != "llama" or STATE.status != "ready" or not STATE.model_id
             or IMAGE_GPU.busy or IMAGE_GPU.parked):
         return Response(status_code=204, headers={"X-HIVI-Prefill": "skipped"})
+    if _PREFILLING:
+        return Response(status_code=204, headers={"X-HIVI-Prefill": "busy"})
+    _PREFILLING = True
+    try:
+        return await _prefill_once(raw, ctx)
+    finally:
+        _PREFILLING = False
+
+
+_CUT = "\u2063HIVI-READ-AHEAD-END\u2063"   # marks where the read-ahead stops in the template
+
+
+def _settled_part(content: str) -> str:
+    """The start of a draft that the sent message will begin with, token for token.
+
+    Attachments up to their closing tag, then the words typed so far minus the last
+    one (it may still grow: "the" can become "there"). Each cut sits just before a
+    spot the tokenizer always splits at ("</documents>", or a space before a letter),
+    so llama.cpp sees the same tokens for the draft and for the finished message.
+    """
+    cut = pasted.block_end(content)
+    if cut:
+        docs = content[:cut]
+        end = docs.rfind("</documents>")
+        words = content[cut:]
+    else:
+        docs, end, words = "", -1, content
+    for i in range(len(words) - 1, 0, -1):
+        if words[i] == " " and words[i - 1].isalnum() and words[i + 1:i + 2].isalpha():
+            return docs + words[:i]
+    return docs[:end] if end >= 0 else ""
+
+
+async def _read_ahead_prompt(body: dict[str, Any]) -> str | None:
+    """The chat as llama.cpp will see it, cut at the end of what is settled.
+
+    Hybrid and recurrent models (Qwen3.5+, Qwen4 35B-A3B) can only reuse a cached
+    prompt the next one continues to the end, or rewind to a checkpoint (8192
+    tokens apart). A read-ahead through the chat endpoint ends in the template's
+    end-of-turn and assistant markers, which the sent message does not have there,
+    so it was thrown away (measured: 0 of 548 tokens reused). Cut before them, the
+    sent message continues it exactly and only its new words are read (0.39 s).
+    None when the template cannot be rendered here (then the chat endpoint is used).
+    """
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs or not isinstance(msgs[-1], dict) \
+            or msgs[-1].get("role") != "user":
+        return None
+    if any(not isinstance(m, dict) or not isinstance(m.get("content", ""), str) for m in msgs):
+        return None   # images: the raw prompt would lose them
+    marked = [*msgs[:-1], {**msgs[-1], "content": _settled_part(msgs[-1]["content"]) + _CUT}]
+    keys = ("model", "chat_template_kwargs", "reasoning_effort", "enable_thinking")
+    req = {"messages": marked, **{k: body[k] for k in keys if k in body}}
+    try:
+        r = await _backend_client().post(f"{BACKEND_BASE}/apply-template", json=req)
+        prompt = r.json().get("prompt") if r.status_code < 400 else None
+    except (httpx.HTTPError, ValueError):
+        return None
+    if not isinstance(prompt, str) or prompt.count(_CUT) != 1:
+        return None
+    return prompt[:prompt.index(_CUT)]
+
+
+async def _prefill_once(raw: bytes, ctx: dict[str, Any]) -> Response:
     try:
         body = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return Response(status_code=204, headers={"X-HIVI-Prefill": "skipped"})
     if not isinstance(body, dict):
         return Response(status_code=204, headers={"X-HIVI-Prefill": "skipped"})
-    memory_engine.EXTRACTOR.cancel()   # the GPU is better spent reading
+    if pasted.block_end(_last_user_text(body)):
+        # A long attachment: the GPU is better spent reading it. A typed draft leaves
+        # memory learning running (it has its own slot): typing is not a reason to
+        # forget what the last reply taught.
+        memory_engine.EXTRACTOR.cancel()
     if ctx["hivi_chat"]:
         body, _ = await _prepare_chat(body, ctx, note=False)
     # Same HAIE pass as the real message. Templates like Qwen4 write the thinking
@@ -1925,7 +2009,8 @@ async def _prefill(raw: bytes, ctx: dict[str, Any], request: Request) -> Respons
     # thinking fields than the message that follows is a different prompt, and
     # llama.cpp then re-reads the whole chat for that message (measured: 0 of 412
     # tokens reused, 5.6 s instead of 0.4 s to the first token).
-    adapted, _ = await asyncio.to_thread(_adapt_chat_body, json.dumps(body).encode("utf-8"))
+    adapted, _ = await asyncio.to_thread(
+        lambda: _adapt_chat_body(json.dumps(body).encode("utf-8"), log=False))
     body = json.loads(adapted)
     fit = context_budget.fit_request(body, STATE.context_size)
     if fit is None or fit.too_long:
@@ -1943,7 +2028,16 @@ async def _prefill(raw: bytes, ctx: dict[str, Any], request: Request) -> Respons
         return Response(status_code=204, headers={"X-HIVI-Prefill": "skipped"})
     t0 = time.perf_counter()
     try:
-        r = await _backend_client().post(f"{BACKEND_BASE}/v1/chat/completions", json=body)
+        prompt = await _read_ahead_prompt(body)
+        if prompt is not None:
+            # Read only (n_predict 0): nothing is generated, so nothing has to be undone.
+            read = {"model": body["model"], "prompt": prompt, "n_predict": 0,
+                    "cache_prompt": True}
+            if "id_slot" in body:
+                read["id_slot"] = body["id_slot"]
+            r = await _backend_client().post(f"{BACKEND_BASE}/completion", json=read)
+        else:
+            r = await _backend_client().post(f"{BACKEND_BASE}/v1/chat/completions", json=body)
         ok = r.status_code < 400
     except httpx.HTTPError:
         ok = False

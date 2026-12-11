@@ -4321,25 +4321,61 @@
       return true;
     }
 
-    // Read ahead: as soon as something long is attached, llama.cpp starts reading
-    // it (the server sends it with max_tokens 1 and keeps it in the prompt cache).
-    // By the time the question is typed, only the question is left to read.
+    // Read ahead: llama.cpp reads the message while it is being written. When
+    // something is attached, or the user pauses typing, the conversation as it will
+    // be sent (history, attachments, the words so far) goes to the server, which has
+    // llama.cpp read it into its prompt cache (max_tokens 1: no reply is made). On
+    // Send only what changed since the last read is left to read.
     let readAheadTimer = null;
-    let readAheadKey = "";
+    let readAheadSent = "";        // conversation key + content of the last read
+    let readAheadInFlight = false;
+    let readAheadAgain = false;    // the draft changed while a read was running
+    let lastKeyAt = 0;
+    let keyGapMs = 180;            // running average gap between keystrokes
+    // A read costs a request and some GPU time; under ~40 new characters (~10
+    // tokens, under 0.1 s to read on Send) it saves nothing worth having.
+    const READ_AHEAD_MIN_NEW_CHARS = 40;
     function engineIsLlama() {
       return activeEngine === "llama" || (engineBadge.textContent || "").toLowerCase().includes("llama");
     }
+    function noteKeystroke() {
+      const now = performance.now();
+      const gap = now - lastKeyAt;
+      lastKeyAt = now;
+      if (gap > 0 && gap < 1500) keyGapMs = keyGapMs * 0.7 + gap * 0.3;
+    }
     function scheduleReadAhead() {
       clearTimeout(readAheadTimer);
-      readAheadTimer = setTimeout(readAhead, 450);
+      // Wait for a real pause: about two and a half keystrokes at this person's
+      // pace, never less than 150 ms or more than 450 ms.
+      const wait = Math.min(450, Math.max(150, keyGapMs * 2.5));
+      readAheadTimer = setTimeout(readAhead, pendingDocs.length ? 150 : wait);
+    }
+    function newChars(before, after) {
+      let i = 0;
+      const n = Math.min(before.length, after.length);
+      while (i < n && before.charCodeAt(i) === after.charCodeAt(i)) i++;
+      return after.length - i;   // what llama.cpp has not read yet
+    }
+    function readAheadContent() {
+      // Exactly what the submit handler will send, so the cache matches token for token.
+      const text = input.value.trim();
+      if (imageMode || pendingImage) return null;   // images: another request shape
+      if (!pendingDocs.length && (!text || looksLikeImageRequest(text))) return null;
+      if (pendingDocs.length && docsTooLong(pendingDocs)) return null;
+      return pendingDocs.length ? wrapDocs(pendingDocs, text) : text;
     }
     function readAhead() {
-      if (!pendingDocs.length || generating || busy || !activeModelId || !engineIsLlama()) return;
-      if (docsTooLong(pendingDocs)) return;
-      const content = wrapDocs(pendingDocs, "");
-      const key = `${chatId}|${messages.length}|${content.length}`;
-      if (key === readAheadKey) return;
-      readAheadKey = key;
+      if (generating || busy || !activeModelId || !engineIsLlama()) return;
+      const content = readAheadContent();
+      if (content == null) return;
+      const head = `${chatId}|${messages.length}|`;
+      const lastContent = readAheadSent.startsWith(head) ? readAheadSent.slice(head.length) : "";
+      if (content === lastContent) return;
+      if (!pendingDocs.length && newChars(lastContent, content) < READ_AHEAD_MIN_NEW_CHARS) return;
+      if (readAheadInFlight) { readAheadAgain = true; return; }   // latest draft wins
+      readAheadInFlight = true;
+      readAheadSent = head + content;
       const payload = {
         model: openaiModelId,
         messages: [{ role: "system", content: SYSTEM }, ...messages, { role: "user", content }],
@@ -4354,7 +4390,13 @@
         method: "POST",
         headers: { "Content-Type": "application/json", ...chatHeaders(), "X-HIVI-Prefill": "1" },
         body: JSON.stringify(payload),
-      }).catch(() => { });
+      }).then((r) => {
+        // Not read (server busy with another read, or skipped): try this draft again.
+        if (r.headers.get("X-HIVI-Prefill") !== "read") readAheadSent = "";
+      }).catch(() => { readAheadSent = ""; }).finally(() => {
+        readAheadInFlight = false;
+        if (readAheadAgain) { readAheadAgain = false; scheduleReadAhead(); }
+      });
     }
     // Warm-up after a load: the first message used to read HIVI's whole system
     // prompt cold, and page the model's CPU-side weights in from disk on the way
@@ -5430,7 +5472,7 @@
         input.focus();
         refreshHealth();
         if (retryWithThinking) setTimeout(() => sendMessage(text, { retry: true }), 0);
-        else if (pendingDocs.length) scheduleReadAhead();
+        else if (pendingDocs.length || input.value.trim()) scheduleReadAhead();
       }
     }
 
@@ -5989,6 +6031,7 @@
       input.value = "";
       autosize();
       updateSendBtn();
+      clearTimeout(readAheadTimer);   // the message itself is on its way
       if (text) suggestRoute(text, Boolean(pendingImage));
       pendingDocs = [];
       renderDocTray();
@@ -6020,6 +6063,8 @@
     input.addEventListener("input", () => {
       autosize();
       updateSendBtn();
+      noteKeystroke();
+      scheduleReadAhead();
     });
     input.addEventListener("paste", (e) => {
       const file = [...(e.clipboardData?.files || [])].find((f) => f.type.startsWith("image/"));

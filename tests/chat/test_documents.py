@@ -104,9 +104,8 @@ async def test_system_prompt_stays_identical_turn_to_turn(store):
         [pasted.Doc("Pasted text", LOG)], "deadline friday hai, what is broken? im stressed")}]}
     out1, h1 = await server._prepare_chat(first, CTX)
     turn = out1["messages"][1]["content"]
-    # documents first, then HIVI's note, then the user's own words last
-    assert turn.startswith(pasted.wrap([pasted.Doc("Pasted text", LOG)]))
-    assert turn.index("</documents>") < turn.index("<hivi_context>") < turn.index("what is broken")
+    # documents, then the user's own words (both read ahead while typing), then HIVI's note
+    assert turn.startswith(first["messages"][0]["content"] + "\n\n<hivi_context>")
     assert "Right now:" in turn and h1["X-HIVI-Mood"].startswith("stressed")
     # a fact learned in the background mid-chat does not change this chat's system prompt
     store.add("Prefers PowerShell one-liners", category="preferences", origin="auto")
@@ -135,8 +134,10 @@ def llama_ready(monkeypatch):
     monkeypatch.setattr(server, "_current_backend_model", lambda: "m")
     monkeypatch.setattr(server.model_router, "resolve", lambda name: None)
     monkeypatch.setattr(server, "backend_model_name", lambda: None)
-    monkeypatch.setattr(server, "_adapt_chat_body", lambda raw: (raw, {}))
-    sent = {"prefill": [], "chat": []}
+    monkeypatch.setattr(server, "_adapt_chat_body", lambda raw, **k: (raw, {}))
+    # prefill: what the read-ahead rendered (messages, thinking fields); read: what
+    # llama.cpp was asked to read; chat: the real messages.
+    sent = {"prefill": [], "read": [], "chat": []}
 
     class Backend:
         def __init__(self, *a, **k):
@@ -149,7 +150,16 @@ def llama_ready(monkeypatch):
             pass
 
         async def post(self, url, json=None, **k):
-            sent["prefill"].append(json)
+            if url.endswith("/apply-template"):
+                msgs = json["messages"]
+                last = {**msgs[-1], "content": msgs[-1]["content"].replace(server._CUT, "")}
+                sent["prefill"].append({**json, "messages": [*msgs[:-1], last]})
+                prompt = "".join(f"<{m['role']}>{m['content']}</{m['role']}>" for m in msgs)
+                return httpx.Response(200, json={"prompt": prompt + "<assistant>"})
+            if url.endswith("/completion"):
+                sent["read"].append(json)
+                return httpx.Response(200, json={"content": ""})
+            sent["prefill"].append(json)    # the chat-endpoint fallback
             return httpx.Response(200, json={"choices": [{"message": {"content": "x"}}]})
 
     async def stream(request, path, body, extra=None, on_close=None, **kw):
@@ -179,7 +189,10 @@ async def test_read_ahead_shares_its_prefix_with_the_real_message(store, llama_r
             "model": "m", "stream": True,
             "messages": [*history, {"role": "user", "content": pasted.wrap(docs, "why is the worker failing")}]})
     pre, real = llama_ready["prefill"][0], llama_ready["chat"][0]
-    assert pre["max_tokens"] == 1 and pre["stream"] is False and pre["cache_prompt"] is True
+    read = llama_ready["read"][0]
+    # read only, nothing generated, and it stops before the end-of-turn markers
+    assert read["n_predict"] == 0 and read["cache_prompt"] is True
+    assert read["prompt"].endswith(pre["messages"][-1]["content"])
     # identical system prompt and history, and the real message extends the read-ahead one
     assert pre["messages"][:-1] == real["messages"][:-1]
     assert real["messages"][-1]["content"].startswith(pre["messages"][-1]["content"])
@@ -216,7 +229,7 @@ async def test_warm_up_after_load_is_the_first_message_minus_its_words(store, ll
     pre, real = llama_ready["prefill"][0], llama_ready["chat"][0]
     assert pre["messages"][0] == real["messages"][0]           # the expensive part, read once
     assert "Ayush" in pre["messages"][0]["content"]
-    assert pre["id_slot"] == real["id_slot"] == runtime.CHAT_SLOT == 0
+    assert llama_ready["read"][0]["id_slot"] == real["id_slot"] == runtime.CHAT_SLOT == 0
 
 
 async def test_warm_up_sends_the_real_message_thinking_fields(store, llama_ready, monkeypatch):
@@ -236,6 +249,91 @@ async def test_warm_up_sends_the_real_message_thinking_fields(store, llama_ready
     keys = ("chat_template_kwargs", "enable_thinking", "reasoning_effort")
     assert real.get("chat_template_kwargs") is not None
     assert {k: pre.get(k) for k in keys} == {k: real.get(k) for k in keys}
+
+
+# --------------------------------------------------- read while typing -- #
+
+def test_read_ahead_stops_where_the_draft_is_settled():
+    """An unfinished last word can still change ("the" -> "there"), and a hybrid model
+    cannot rewind one token: the read stops before it, at a space before a letter."""
+    assert server._settled_part("how do I fix this bu") == "how do I fix this"
+    assert server._settled_part("hello") == ""
+    assert server._settled_part("") == ""
+    docs = pasted.wrap([pasted.Doc("p", "x")])
+    assert server._settled_part(docs).endswith("</document>\n")      # before </documents>
+    assert server._settled_part(docs + "why is it fai") == docs + "why is it"
+
+
+async def test_read_ahead_falls_back_to_the_chat_endpoint(store, llama_ready, monkeypatch):
+    async def no_template(body):
+        return None
+    monkeypatch.setattr(server, "_read_ahead_prompt", no_template)
+    async with RealClient(transport=httpx.ASGITransport(app=server.app), base_url="http://h") as c:
+        r = await c.post("/v1/chat/completions", headers={**HEADERS, "X-HIVI-Prefill": "1"}, json={
+            "model": "m", "messages": [{"role": "user", "content": "a question typed so far"}]})
+    assert r.headers["X-HIVI-Prefill"] == "read" and llama_ready["read"] == []
+    assert llama_ready["prefill"][0]["max_tokens"] == 1
+
+async def test_typed_draft_is_an_exact_prefix_of_the_sent_message(store, llama_ready):
+    """With recall and mood in play, everything the draft read-ahead sent (system prompt,
+    history, the words typed so far) is still the start of the real message: HIVI's
+    note goes after the words, not before them."""
+    store.add("Deadline for the gait paper is Friday", category="projects")
+    system = {"role": "system", "content": "You are HIVI."}
+    words = "the gait paper deadline is friday and im stressed, how do I split the work"
+    async with RealClient(transport=httpx.ASGITransport(app=server.app), base_url="http://h") as c:
+        r = await c.post("/v1/chat/completions", headers={**HEADERS, "X-HIVI-Prefill": "1"}, json={
+            "model": "m", "stream": True, "messages": [system, {"role": "user", "content": words[:50]}]})
+        assert r.headers["X-HIVI-Prefill"] == "read"
+        await c.post("/v1/chat/completions", headers=HEADERS, json={
+            "model": "m", "stream": True, "messages": [system, {"role": "user", "content": words}]})
+    pre, real = llama_ready["prefill"][0], llama_ready["chat"][0]
+    sent_turn = real["messages"][-1]["content"]
+    assert "<hivi_context>" in sent_turn and "<hivi_context>" not in pre["messages"][-1]["content"]
+    assert pre["messages"][:-1] == real["messages"][:-1]
+    assert sent_turn.startswith(pre["messages"][-1]["content"])
+
+
+async def test_draft_read_ahead_is_never_logged(store, llama_ready, monkeypatch, tmp_path):
+    import haie.eval_store as eval_store
+
+    monkeypatch.setattr(eval_store, "EVAL_DIR", tmp_path / "haie")
+    monkeypatch.setattr(eval_store, "EVAL_PATH", tmp_path / "haie" / "eval.jsonl")
+    monkeypatch.setattr(server, "_adapt_chat_body", REAL_ADAPT)
+    async with RealClient(transport=httpx.ASGITransport(app=server.app), base_url="http://h") as c:
+        r = await c.post("/v1/chat/completions", headers={**HEADERS, "X-HIVI-Prefill": "1"}, json={
+            "model": "m", "messages": [{"role": "user", "content": "my private half-written draft"}]})
+        assert r.headers["X-HIVI-Prefill"] == "read"
+    assert not (tmp_path / "haie" / "eval.jsonl").exists()
+
+
+async def test_one_read_ahead_at_a_time_and_it_can_be_turned_off(store, llama_ready, monkeypatch):
+    body = {"model": "m", "messages": [{"role": "user", "content": "a draft that is long enough"}]}
+    async with RealClient(transport=httpx.ASGITransport(app=server.app), base_url="http://h") as c:
+        monkeypatch.setattr(server, "_PREFILLING", True)          # another read is running
+        r = await c.post("/v1/chat/completions", headers={**HEADERS, "X-HIVI-Prefill": "1"}, json=body)
+        assert r.status_code == 204 and r.headers["X-HIVI-Prefill"] == "busy"
+        monkeypatch.setattr(server, "_PREFILLING", False)
+        monkeypatch.setenv("HIVI_READ_AHEAD", "0")
+        r = await c.post("/v1/chat/completions", headers={**HEADERS, "X-HIVI-Prefill": "1"}, json=body)
+        assert r.headers["X-HIVI-Prefill"] == "off"
+        monkeypatch.delenv("HIVI_READ_AHEAD")
+        r = await c.post("/v1/chat/completions", headers={**HEADERS, "X-HIVI-Prefill": "1"}, json=body)
+        assert r.headers["X-HIVI-Prefill"] == "read" and server._PREFILLING is False
+    assert len(llama_ready["prefill"]) == 1
+
+
+async def test_typing_does_not_cancel_memory_learning_but_an_attachment_does(
+        store, llama_ready, monkeypatch):
+    cancels = []
+    monkeypatch.setattr(memory_engine.EXTRACTOR, "cancel", lambda: cancels.append(1))
+    async with RealClient(transport=httpx.ASGITransport(app=server.app), base_url="http://h") as c:
+        await c.post("/v1/chat/completions", headers={**HEADERS, "X-HIVI-Prefill": "1"}, json={
+            "model": "m", "messages": [{"role": "user", "content": "just typing a question here"}]})
+        assert cancels == []
+        await c.post("/v1/chat/completions", headers={**HEADERS, "X-HIVI-Prefill": "1"}, json={
+            "model": "m", "messages": [{"role": "user", "content": pasted.wrap([pasted.Doc("p", LOG)])}]})
+        assert cancels == [1]
 
 
 async def test_memory_learning_never_takes_the_chat_slot(store, llama_ready, monkeypatch):
