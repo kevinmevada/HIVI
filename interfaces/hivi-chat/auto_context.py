@@ -29,9 +29,10 @@ INTRO = "Context for my next message, gathered by HIVI (not typed by me):"
 # In the system prompt (the same every turn) so the model knows what it can do.
 SYSTEM_NOTE = ("Internet: HIVI looks things up online by itself when a message needs fresh facts (news, "
                "prices, weather, scores, releases, links) and gives you the results in a context message "
-               "just before the user's message. Never say you have no internet or no live data. If a "
-               "question needs fresh facts and no web results came with it, say you didn't look it up "
-               "this time and that asking again with \"search\" or more detail will make HIVI check.")
+               "just before the user's message. Never say you have no internet or no live data, and never "
+               "send the user to other websites or apps instead of answering. If a question needs fresh "
+               "facts and no web results came with it, say in one line that you didn't look it up this "
+               "time and that asking again with \"search\" will make HIVI check.")
 _HOME_RE = re.compile(r"\b(?i:live[sd]?|living|based|located|stay(?:s|ing)?)\s+(?i:in)\s+([A-Z][A-Za-z .'-]{1,40})")
 
 

@@ -353,3 +353,37 @@ async def test_weather_without_a_place_uses_where_the_user_lives(monkeypatch):
     monkeypatch.setattr(web_access, "weather", weather)
     block, _, _ = await web_access.gather("whats weather today", home="Chicago")
     assert seen["place"] == "Chicago" and "Now: clear" in block
+
+
+@pytest.mark.parametrize(("text", "why"), [
+    ("any footbal matches right now ?", "live"), ("arsenal score", "live"), ("usd to inr", "live"),
+    ("bitcoin price", "live"), ("apple stock price", "live"), ("ipl score", "live"),
+    ("write a football game in python", ""), ("explain the rules of cricket", ""),
+    ("my favourite game is chess", "")])
+def test_live_data_questions_need_the_web(text, why):
+    assert web_access.needs_web(text) == why
+
+
+async def test_live_data_answers_before_any_web_search(monkeypatch):
+    import live_data
+
+    async def lookup(client, text):
+        return [live_data.Source("ESPN football scoreboard", "https://www.espn.com/soccer/scoreboard",
+                                 "LIVE NOW:\n- Pumas UNAM 1 - 1 America - HT")]
+
+    async def search(*a, **k):
+        raise AssertionError("no web search when a data service answered")
+    monkeypatch.setattr(live_data, "lookup", lookup)
+    monkeypatch.setattr(web_access, "search", search)
+    block, sources, problem = await web_access.gather("any football matches right now?")
+    assert "Pumas UNAM 1 - 1 America" in block and sources[0].url.startswith("https://www.espn.com")
+    assert "Do NOT tell the user to check other" in block and not problem
+
+
+def test_scoreboard_lines_read_like_a_score():
+    import live_data
+    live = {"status": {"type": {"state": "in", "shortDetail": "75'"}}, "season": {"slug": "laliga"},
+            "competitions": [{"competitors": [
+                {"homeAway": "home", "score": "2", "team": {"displayName": "Elche"}},
+                {"homeAway": "away", "score": "1", "team": {"displayName": "Sevilla"}}]}]}
+    assert live_data._event_line(live) == ("in", "Elche 2 - 1 Sevilla — 75' [laliga]")
