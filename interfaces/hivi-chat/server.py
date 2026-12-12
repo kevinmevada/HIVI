@@ -19,19 +19,24 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import auto_context
 import aux_services
 import backups
 import chat_history
+import cloud_chat
 import context_budget
 import gpu_doctor
 import httpx
 import image_gen
 import image_server
+import key_vault
 import long_answers
 import memory_engine
 import model_router
 import pasted
+import skill_finder
 import personal_memory as pm
+import skills
 import soul
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -99,6 +104,67 @@ class _MemoryEditsRefreshProfiles:
 
 
 app.add_middleware(_MemoryEditsRefreshProfiles)
+
+_LOOPBACK = ("127.0.0.1", "localhost", "[::1]", "::1")
+
+
+def _host_name(value: str) -> str:
+    """'127.0.0.1:7860' -> '127.0.0.1'; '[::1]:7860' -> '[::1]'."""
+    value = value.strip().lower()
+    if value.startswith("["):
+        return value[: value.find("]") + 1] if "]" in value else value
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+
+
+def _allowed_hosts() -> set[str]:
+    extra = os.environ.get("HIVI_ALLOWED_HOSTS", "")
+    return set(_LOOPBACK) | {h.strip().lower() for h in extra.split(",") if h.strip()}
+
+
+class _LocalOnly:
+    """Only this PC's own pages and programs may use HIVI.
+
+    Any website the user visits can send requests to 127.0.0.1. Without this, a
+    page could add or wipe memories, delete chats, run the GPU, or, through DNS
+    rebinding (a hostile domain that resolves to 127.0.0.1), read everything HIVI
+    stores. So: the Host header must name this machine (stops rebinding), and a
+    request that changes anything is refused when a browser says it comes from
+    another site (Origin / Sec-Fetch-Site). Programs that send no Origin (curl,
+    editors, other local tools using the OpenAI endpoint) keep working.
+    HIVI_ALLOWED_HOSTS adds names, e.g. a LAN address when serving with --host.
+    """
+
+    def __init__(self, inner) -> None:
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.inner(scope, receive, send)
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        allowed = _allowed_hosts()
+        reason = None
+        if _host_name(headers.get("host", "")) not in allowed:
+            reason = "unknown Host"
+        elif scope.get("method") not in ("GET", "HEAD", "OPTIONS"):
+            origin = headers.get("origin")
+            if origin is not None:
+                host = origin.split("://", 1)[-1] if "://" in origin else ""
+                if origin == "null" or _host_name(host) not in allowed:
+                    reason = "cross-site request"
+            elif headers.get("sec-fetch-site") == "cross-site":
+                reason = "cross-site request"
+        if reason is None:
+            await self.inner(scope, receive, send)
+            return
+        body = json.dumps({"detail": f"refused: {reason}"}).encode("utf-8")
+        await send({"type": "http.response.start", "status": 403,
+                    "headers": [(b"content-type", b"application/json"),
+                                (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+
+app.add_middleware(_LocalOnly)
 _TIMEOUT = httpx.Timeout(600.0, connect=30.0)
 
 # One pooled client for every call to the local backend. A new client per request
@@ -1331,7 +1397,12 @@ def _chat_context(request: Request) -> dict[str, Any]:
         "title": (h.get("x-hivi-chat-title") or "").strip()[:120] or None,
         "temporary": h.get("x-hivi-temporary", "").strip() in ("1", "true", "yes"),
         "internal": bool(h.get("x-hivi-internal")),
+        "web": (h.get("x-hivi-web") or "auto").strip().lower()[:10],
     }
+
+
+def request_web_mode(ctx: dict[str, Any]) -> str:
+    return ctx.get("web") or "auto"
 
 
 def _command_reply(kind: str, result: dict[str, Any], user_name: str) -> str:
@@ -1492,8 +1563,19 @@ async def _prepare_chat(body: dict[str, Any], ctx: dict[str, Any], *,
     base = client_system if isinstance(client_system, str) and client_system.strip() else soul.BASE
     system = soul.build_system_prompt(profile=profile, personality=bool(settings["personality"]),
                                       base=base)
+    if auto_context.web_allowed(None):
+        system = f"{system}\n\n{auto_context.SYSTEM_NOTE}"
+    skill_block = await asyncio.to_thread(skills.system_block)
+    if skill_block:
+        system = f"{system}\n\n{skill_block}"
     msgs = [m for m in body.get("messages", []) if not (isinstance(m, dict) and m.get("role") == "system")]
-    msgs = _with_turn_note(msgs, soul.build_turn_note(recalled=recalled, mood=mood))
+    turn = soul.build_turn_note(recalled=recalled, mood=mood)
+    if note:
+        skill_note, named = await asyncio.to_thread(skills.turn_note, signal_text)
+        if skill_note:
+            turn = f"{turn}\n\n{skill_note}" if turn else skill_note
+            headers["X-HIVI-Skills"] = ",".join(named)[:200]
+    msgs = _with_turn_note(msgs, turn)
     out = dict(body)
     out["messages"] = [{"role": "system", "content": system}, *msgs]
     if use_memory:
@@ -1778,6 +1860,84 @@ async def api_chats_delete_all(request: Request):
     return {"status": "deleted", "count": await asyncio.to_thread(chat_history.store().delete_all)}
 
 
+@app.get("/api/skills")
+async def api_skills(refresh: int = 0):
+    found = await asyncio.to_thread(skills.all_skills, bool(refresh))
+    on = set(skills.enabled_ids())
+    used = sum(s.chars for s in found if s.id in on)
+    return {"root": str(skills.root()), "budget": skills.BUDGET_CHARS, "used": used,
+            "skills": [{"id": s.id, "pack": s.pack, "name": s.name, "description": s.description,
+                        "chars": s.chars, "enabled": s.id in on} for s in found]}
+
+
+@app.post("/api/skills/toggle")
+async def api_skills_toggle(request: Request):
+    data = await request.json()
+    try:
+        ids = await asyncio.to_thread(skills.set_enabled, str(data.get("id") or ""), bool(data.get("enabled")))
+    except KeyError:
+        raise HTTPException(404, "No such skill") from None
+    return {"enabled": ids}
+
+
+@app.get("/api/skills/suggestions/{token}")
+async def api_skill_suggestions(token: str):
+    found = await skill_finder.result(token[:32])
+    if found is None:
+        raise HTTPException(404, "No such search")
+    return found
+
+
+@app.post("/api/skills/install")
+async def api_skill_install(request: Request):
+    data = await request.json()
+    try:
+        return await skill_finder.install(str(data.get("repo") or ""))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"GitHub: {type(exc).__name__}") from None
+
+
+@app.get("/api/keys")
+async def api_keys():
+    return {"providers": await asyncio.to_thread(key_vault.listing),
+            "web": os.environ.get("HIVI_WEB", "1").strip().lower() not in ("0", "false", "off", "no")}
+
+
+@app.put("/api/keys/{provider}")
+async def api_keys_put(provider: str, request: Request):
+    data = await request.json()
+    try:
+        await asyncio.to_thread(key_vault.put, provider, data.get("key"))
+    except KeyError:
+        raise HTTPException(404, "Unknown provider") from None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    cloud_chat._MODELS.pop(provider, None)
+    return {"ok": True}
+
+
+@app.delete("/api/keys/{provider}")
+async def api_keys_delete(provider: str):
+    cloud_chat._MODELS.pop(provider, None)
+    return {"deleted": await asyncio.to_thread(key_vault.delete, provider)}
+
+
+@app.get("/api/cloud/models")
+async def api_cloud_models(refresh: int = 0):
+    out, errors = {}, {}
+    for p in key_vault.PROVIDERS.values():
+        if p.kind != "chat" or not key_vault.has(p.id):
+            continue
+        try:
+            out[p.id] = await cloud_chat.list_models(p.id, refresh=bool(refresh))
+        except Exception as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            errors[p.id] = f"HTTP {status}" if status else type(exc).__name__
+    return {"models": out, "errors": errors}
+
+
 @app.get("/api/soul/mood")
 async def api_soul_mood(text: str = ""):
     return soul.read_mood(text).to_dict()
@@ -2002,8 +2162,12 @@ async def _prefill_once(raw: bytes, ctx: dict[str, Any]) -> Response:
         # memory learning running (it has its own slot): typing is not a reason to
         # forget what the last reply taught.
         memory_engine.EXTRACTOR.cancel()
+    auto: dict[str, str] = {}
     if ctx["hivi_chat"]:
         body, _ = await _prepare_chat(body, ctx, note=False)
+        draft = context_budget.trim_for_signals(_last_user_text(body))
+        body, auto = await auto_context.apply(body, ctx["chat_id"], draft,
+                                              web_mode=request_web_mode(ctx), draft=True)
     # Same HAIE pass as the real message. Templates like Qwen4 write the thinking
     # switch and effort at the very top of the prompt: a read-ahead with other
     # thinking fields than the message that follows is a different prompt, and
@@ -2046,7 +2210,9 @@ async def _prefill_once(raw: bytes, ctx: dict[str, Any]) -> Response:
     secs = time.perf_counter() - t0
     return Response(status_code=204, headers={"X-HIVI-Prefill": "read" if ok else "failed",
                                               "X-HIVI-Prefill-Seconds": f"{secs:.1f}",
-                                              "X-HIVI-Prefill-Tokens": str(fit.prompt)})
+                                              "X-HIVI-Prefill-Tokens": str(fit.prompt),
+                                              **({"X-HIVI-Auto": auto["X-HIVI-Auto"]}
+                                                 if "X-HIVI-Auto" in auto else {})})
 
 
 def _requested_model(raw: bytes) -> str | None:
@@ -2120,7 +2286,20 @@ async def openai_proxy(path: str, request: Request):
                 return _json_reply(reply, STATE.model_id)
             memory_engine.EXTRACTOR.cancel()   # a new message outranks learning from the last one
             body_obj, memory_headers = await _prepare_chat(body_obj, ctx)
+            if user_text:
+                body_obj, auto_headers = await auto_context.apply(
+                    body_obj, ctx["chat_id"], context_budget.trim_for_signals(user_text),
+                    web_mode=request.headers.get("x-hivi-web"), draft=False)
+                memory_headers.update(auto_headers)
             raw = json.dumps(body_obj).encode("utf-8")
+            target = cloud_chat.parse_target(request.headers.get("x-hivi-cloud"))
+            if target is not None:
+                on_cloud_reply = None
+                if user_text:
+                    def on_cloud_reply(reply_text: str, _u=user_text, _c=ctx) -> None:
+                        _schedule_extraction(_u, reply_text, _c)
+                return await cloud_chat.respond(body_obj, target[0], target[1], memory_headers,
+                                                on_reply=on_cloud_reply)
     resolved = await asyncio.to_thread(model_router.resolve, _requested_model(raw))
     if IMAGE_GPU.parked and not STATE.model_id:
         if resolved is None:
@@ -2593,6 +2772,10 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=7860)
     args = ap.parse_args()
     _OWN_PORT["value"] = args.port
+    if _host_name(args.host) not in _LOOPBACK and args.host not in ("0.0.0.0", "::"):
+        # Serving on a named address: requests will carry it as their Host.
+        os.environ["HIVI_ALLOWED_HOSTS"] = ",".join(
+            filter(None, [os.environ.get("HIVI_ALLOWED_HOSTS", ""), args.host]))
     print(f"HIVI UI  http://{args.host}:{args.port}")
     print("API      /api/models  /api/select  /api/status  /api/engine")
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

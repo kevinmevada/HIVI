@@ -30,6 +30,10 @@ endpoint that other tools can call. Nothing leaves your machine.
 | Vision | registry + runtime + UI | A model with an `mmproj*.gguf` beside it loads in llama.cpp with `--mmproj`; the **Image** button is enabled only for those models. |
 | Image generation | `image_gen.py`, `image_server.py` | Local text-to-image through stable-diffusion.cpp, with an optional LoRA (e.g. a few-step Turbo LoRA). A persistent `sd-server` keeps the weights loaded between pictures (`sd-cli` is the fallback). The chat model is paused while you make images and comes back shortly after the last one. |
 | Fast replies | `server.py`, `runtime.py`, UI | The prompt is kept identical from turn to turn so llama.cpp reuses its cache. HIVI warms a model right after it loads and reads your message while you type, so on Send only the last few words are new: a 530-token message starts answering in about 0.45 s instead of 3.6–7.5 s (Qwen4 35B-A3B, RTX 5060 8 GB). Chat and background memory work use separate llama.cpp slots. |
+| Web access | `web_access.py`, `auto_context.py` | HIVI goes online by itself when a message needs fresh facts (news, prices, scores, releases, links, "search…"); Settings > Cloud & keys > Internet turns it off. The search (DuckDuckGo, or Brave with a key) and page reading start while you type and are read ahead, so a typed question answers in about 0.3 s after Send; sent at once, about 18 s on this PC. Only passages matching the question are kept, and sources are cited. Links to this PC or the LAN are refused, also after redirects. |
+| Skills | `skills.py`, `skill_finder.py`, Settings > Skills | Instruction packs (`SKILL.md` files) in `data/skills/`. HIVI picks the skill that fits each message on its own; one switched on joins every chat; `/name` uses one once. When a task has no fitting skill, HIVI searches GitHub for skill packs and offers a Download button (Markdown only). Nothing in a pack is ever run. |
+| Cloud models and keys | `cloud_chat.py`, `key_vault.py`, Settings > Cloud & keys | Chat through OpenAI, Anthropic, Gemini or OpenRouter with your own key; HIVI's character, memory, skills and web results still apply. Keys are encrypted with Windows DPAPI in `data/secrets/` and never sent back to the UI. |
+| Local-only API | `server.py` (`_LocalOnly`) | Refuses requests whose Host isn't this machine (DNS rebinding) and changes sent by other websites (Origin / Sec-Fetch-Site), so a web page can't read or wipe your memory. |
 | Retrieval services | `interfaces/hivi-chat/aux_services.py` | Embedding (`:8081`) and reranker (`:8082`) `llama-server` side services, started on demand and stopped when idle. |
 | Personal memory | `personal_memory.py`, `memory_engine.py` | Local SQLite memory: remember/forget (English and Hinglish), automatic learning after replies, recall in later chats, undo, temporary chats, import/export. |
 | Chat history | `chat_history.py` | Chats saved to `data/memory/chats.db`; full-text search, pin, rename, delete, `Ctrl+Shift+H`. |
@@ -76,6 +80,8 @@ Engines are not committed to this repo. You still need a built `llama-server`
 | `HIVI_BACKEND_PORT` | `8080` |
 | `HIVI_HAIE_SEMANTIC` | off; `1` enables the extra LLM intent-classification call |
 | `HIVI_READ_AHEAD` | on; `0` stops reading drafts, attachments and warm-ups ahead of Send |
+| `HIVI_WEB` | on; `0` turns web search off for everyone, whatever the globe button says |
+| `HIVI_ALLOWED_HOSTS` | extra host names the API answers to (comma-separated), e.g. a LAN name when serving with `--host` |
 | `HIVI_CTX`, `HIVI_UBATCH`, `HIVI_THREADS` | chosen per model; override the context window, prompt micro-batch and CPU threads |
 
 The full list (router limits, RAM reserve, side-service ports and timeouts) is in
@@ -123,8 +129,10 @@ Swaps take time (a ~20 GB model reloads from disk), so batch requests by model.
 
 ## Your data
 
-Personal memory, chat history, feedback and backups stay on this PC under
-`data/` (git-ignored). Use a temporary chat for a conversation that should neither
+Personal memory, chat history, feedback, backups, skill packs and API keys stay on
+this PC under `data/` (git-ignored). With a cloud model picked, your messages,
+HIVI's character and your memories go to that provider; with the globe on, the
+search engine sees a short query made from your message. Use a temporary chat for a conversation that should neither
 read nor write memory. Open **Memory & settings** from the gear button in the UI.
 Backups default to `data/backups/` and can be pointed at a USB drive.
 

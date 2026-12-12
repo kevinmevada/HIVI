@@ -10,6 +10,12 @@ sys.path.insert(0, str(CHAT_DIR))
 
 
 @pytest.fixture(autouse=True)
+def _test_hosts(monkeypatch):
+    """The in-process test clients use made-up hosts (http://h, http://hivi)."""
+    monkeypatch.setenv("HIVI_ALLOWED_HOSTS", "h,hivi,fake")
+
+
+@pytest.fixture(autouse=True)
 def _fresh_backend_gate(monkeypatch):
     """The gate's asyncio events bind to one event loop; each test gets its own."""
     import server

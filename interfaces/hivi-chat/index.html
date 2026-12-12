@@ -2404,6 +2404,125 @@
       justify-content: flex-end;
     }
 
+    /* Web search and cloud model */
+    .cloud-chip {
+      background: var(--accent);
+      color: var(--on-accent);
+    }
+
+    .cloud-chip:hover {
+      filter: brightness(1.08);
+    }
+
+    .web-sources {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 10px;
+      font-size: 12px;
+    }
+
+    .web-sources a {
+      max-width: 280px;
+      overflow: hidden;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--fill);
+      color: var(--label-2);
+      text-decoration: none;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .web-sources a:hover {
+      background: var(--fill-2);
+      color: var(--label);
+    }
+
+    .skill-suggest {
+      margin-top: 12px;
+      padding: 12px 14px;
+      border: 0.5px solid var(--sep);
+      border-radius: 14px;
+      background: var(--fill);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .skill-suggest .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 8px;
+    }
+
+    .skill-suggest a {
+      color: var(--label);
+      font-weight: 600;
+    }
+
+    .skill-suggest .meta {
+      display: block;
+      color: var(--label-3);
+      font-size: 12px;
+    }
+
+    /* Skills and keys tabs */
+    .tab-intro {
+      margin: 4px 0 8px;
+      color: var(--label-3);
+      font-size: 12.5px;
+      line-height: 1.5;
+    }
+
+    .skill-pack {
+      margin: 16px 0 2px;
+      color: var(--label-2);
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .skill-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 12px;
+      align-items: center;
+      padding: 8px 0;
+      border-bottom: 0.5px solid var(--sep);
+      font-size: 13.5px;
+    }
+
+    .skill-row .sub {
+      display: -webkit-box;
+      overflow: hidden;
+      margin-top: 2px;
+      color: var(--label-3);
+      font-size: 12px;
+      line-height: 1.4;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+    }
+
+    .srow input[type="password"],
+    .srow select {
+      width: 200px;
+      padding: 7px 10px;
+      border: 0.5px solid var(--sep);
+      border-radius: 9px;
+      background: var(--bg);
+      color: var(--label);
+      font: inherit;
+      font-size: 13px;
+    }
+
+    .key-acts {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 6px;
+    }
+
     /* Temporary chat: memory neither read nor written */
     #tempBtn.on {
       background: var(--accent);
@@ -3196,6 +3315,13 @@
                 </svg>
                 <span id="thinkLabel">Think · Auto</span>
               </button>
+              <button class="think-btn cloud-chip" id="cloudChip" type="button" hidden>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
+                  stroke-linejoin="round" aria-hidden="true">
+                  <path d="M7 18.5h10a4 4 0 0 0 .6-7.95A5.5 5.5 0 0 0 7 9.5a4.5 4.5 0 0 0 0 9z" />
+                </svg>
+                <span id="cloudLabel"></span>
+              </button>
             </div>
             <div class="composer-tools">
               <button class="icon-btn" id="aspectBtn" type="button" title="Image shape" aria-label="Image shape: square">1:1</button>
@@ -3282,6 +3408,8 @@
     <div class="tabs" role="tablist">
       <button type="button" role="tab" data-tab="memory" aria-selected="true">Memory</button>
       <button type="button" role="tab" data-tab="soul" aria-selected="false">You &amp; HIVI</button>
+      <button type="button" role="tab" data-tab="skills" aria-selected="false">Skills</button>
+      <button type="button" role="tab" data-tab="keys" aria-selected="false">Cloud &amp; keys</button>
       <button type="button" role="tab" data-tab="backups" aria-selected="false">Backups</button>
     </div>
     <div class="sheet-body">
@@ -3364,6 +3492,36 @@
         <p class="sub" id="bakLast" style="margin:0 0 8px;color:var(--label-2);font-size:12.5px"></p>
         <div id="snapList"></div>
         <p class="status-msg" id="bakStatus"></p>
+      </section>
+      <section id="tab-skills" role="tabpanel" hidden>
+        <p class="tab-intro">Instruction packs HIVI follows. A skill that's on joins every chat. Type
+          <code>/name</code> in a message to use one just once. Packs live in <code id="skillRoot">data/skills</code>,
+          and HIVI only reads their text: nothing in them is ever run.</p>
+        <div class="srow">
+          <span>In use<span class="sub" id="skillBudget">—</span></span>
+          <button type="button" class="btn" id="skillRefresh">Rescan folder</button>
+        </div>
+        <input type="search" class="mem-search" id="skillSearch" placeholder="Search skills" aria-label="Search skills" />
+        <div id="skillList"></div>
+        <p class="status-msg" id="skillStatus"></p>
+      </section>
+      <section id="tab-keys" role="tabpanel" hidden>
+        <div class="srow">
+          <span>Chat with<span class="sub">Pick a cloud model to answer instead of your local one. Your messages,
+              HIVI's character and your memories then go to that provider.</span></span>
+          <select id="cloudSelect" aria-label="Chat with"></select>
+        </div>
+        <div class="srow">
+          <span>Internet<span class="sub">Auto: HIVI goes online by itself when a message needs fresh facts (news,
+              prices, scores, releases, links, "search…"), starting while you type. Off: never.</span></span>
+          <button type="button" class="toggle" id="setWeb" role="switch" aria-checked="true"
+            aria-label="Internet"></button>
+        </div>
+        <div id="keyList"></div>
+        <p class="tab-intro">Keys are encrypted by Windows (DPAPI) in <code>data/secrets</code>. Only your Windows
+          account can read them, and HIVI never shows a key again after you save it. Web search works without
+          a key; a Brave key gives better results.</p>
+        <p class="status-msg" id="keyStatus"></p>
       </section>
     </div>
   </aside>
@@ -4366,13 +4524,16 @@
       return pendingDocs.length ? wrapDocs(pendingDocs, text) : text;
     }
     function readAhead() {
-      if (generating || busy || !activeModelId || !engineIsLlama()) return;
+      if (generating || busy || !activeModelId || !engineIsLlama() || cloudTarget) return;
       const content = readAheadContent();
       if (content == null) return;
       const head = `${chatId}|${messages.length}|`;
       const lastContent = readAheadSent.startsWith(head) ? readAheadSent.slice(head.length) : "";
       if (content === lastContent) return;
-      if (!pendingDocs.length && newChars(lastContent, content) < READ_AHEAD_MIN_NEW_CHARS) return;
+      // The first read of a message starts early (12 characters): it is also when HIVI
+      // decides whether to go online, and the search runs while the rest is typed.
+      const minNew = lastContent ? READ_AHEAD_MIN_NEW_CHARS : 12;
+      if (!pendingDocs.length && newChars(lastContent, content) < minNew) return;
       if (readAheadInFlight) { readAheadAgain = true; return; }   // latest draft wins
       readAheadInFlight = true;
       readAheadSent = head + content;
@@ -4388,11 +4549,16 @@
       applyThinkMode(payload, {});
       fetch("/v1/chat/completions", {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...chatHeaders(), "X-HIVI-Prefill": "1" },
+        headers: { "Content-Type": "application/json", ...chatHeaders(), "X-HIVI-Prefill": "1", "X-HIVI-Web": webMode },
         body: JSON.stringify(payload),
       }).then((r) => {
         // Not read (server busy with another read, or skipped): try this draft again.
         if (r.headers.get("X-HIVI-Prefill") !== "read") readAheadSent = "";
+        else if (!generating) {
+          plannedAuto = r.headers.get("X-HIVI-Auto") || "";
+          const plan = describeAuto(plannedAuto);
+          adaptiveHint.textContent = plan ? "HIVI " + plan : DEFAULT_HINT;
+        }
       }).catch(() => { readAheadSent = ""; }).finally(() => {
         readAheadInFlight = false;
         if (readAheadAgain) { readAheadAgain = false; scheduleReadAhead(); }
@@ -5150,12 +5316,12 @@
       const cont = opts.cont || null;   // { wrap, body, text, count, mode }
       let retryWithThinking = false;
       let continuing = false;
-      if (!activeModelId) {
+      if (!activeModelId && !cloudTarget) {
         addNote("Load a model first. Pick one at the top and press Load.");
         return;
       }
       const image = pendingImage;
-      if (image && !activeVision) {
+      if (image && !activeVision && !cloudTarget) {
         addNote("This model can’t read images. Load a model with a vision projector to send one.", true);
         return;
       }
@@ -5203,7 +5369,9 @@
         payload.chat_template_kwargs = { enable_thinking: false };
         payload.enable_thinking = false;
       }
-      adaptiveHint.textContent = "Waiting for the model…";
+      adaptiveHint.textContent = !cont && !retry && webMode === "auto" && plannedAuto.includes("web")
+        ? "Reading the web…" : "Waiting for the model…";
+      plannedAuto = "";
 
 
       // Typewriter: network may dump big chunks; reveal at a readable pace,
@@ -5275,6 +5443,7 @@
           method: "POST",
           headers: {
             "Content-Type": "application/json", Accept: "text/event-stream", ...chatHeaders(), ...thinkHeaders,
+            ...webCloudHeaders(),
             ...(cont ? { "X-HIVI-Continue": "1" } : {}),
           },
           body: JSON.stringify(payload),
@@ -5309,6 +5478,19 @@
         if (mood) parts.push(`mood ${mood}`);
         const recalled = h("X-HIVI-Recalled");
         if (recalled) parts.push(`${recalled} ${recalled === "1" ? "memory" : "memories"} recalled`);
+        const webN = h("X-HIVI-Web");
+        if (webN) {
+          parts.push(`read ${webN} web ${webN === "1" ? "page" : "pages"}`);
+          renderSources(wrap, h("X-HIVI-Web-Sources"));
+        } else if (h("X-HIVI-Web-Problem")) {
+          parts.push(`web: ${h("X-HIVI-Web-Problem")}`);
+        }
+        const cloudUsed = h("X-HIVI-Cloud");
+        if (cloudUsed) parts.push(`cloud ${cloudUsed}`);
+        const skillsUsed = h("X-HIVI-Skills");
+        if (skillsUsed) parts.push(`skill /${skillsUsed}`);
+        const skillSearch = h("X-HIVI-Skill-Search");
+        if (skillSearch) suggestSkills(wrap, skillSearch);
         const memMode = h("X-HIVI-Memory");
         isCommand = memMode === "command";
         // The server keeps long answers going itself (long_answers.py); the UI's own
@@ -5758,6 +5940,261 @@
       setTemporary(!temporary);
     });
 
+    /* Web search and cloud model (composer) */
+    const cloudChip = $("cloudChip");
+    const cloudSelect = $("cloudSelect");
+    let webMode = "auto";
+    let cloudTarget = "";
+    let plannedAuto = "";   // what the last read-ahead said this message will use ("web,skill:tdd")
+    try {
+      webMode = localStorage.getItem("hivi.web") === "off" ? "off" : "auto";
+      cloudTarget = localStorage.getItem("hivi.cloud") || "";
+    } catch (_) { }
+    function renderWeb() { $("setWeb").setAttribute("aria-checked", String(webMode === "auto")); }
+    $("setWeb").addEventListener("click", () => {
+      webMode = webMode === "auto" ? "off" : "auto";
+      try { localStorage.setItem("hivi.web", webMode); } catch (_) { }
+      renderWeb();
+      $("keyStatus").textContent = webMode === "auto" ? "HIVI goes online when a message needs it." : "HIVI stays offline.";
+    });
+    function describeAuto(value) {
+      const bits = [];
+      for (const part of String(value || "").split(",")) {
+        if (part === "web") bits.push("will check the web");
+        else if (part.startsWith("skill:")) bits.push(`skill /${part.slice(6)}`);
+      }
+      return bits.join(" · ");
+    }
+    async function suggestSkills(wrap, token) {
+      try {
+        const r = await fetch("/api/skills/suggestions/" + encodeURIComponent(token), { cache: "no-store" });
+        if (!r.ok) return;
+        const data = await r.json();
+        if (!data.suggestions || !data.suggestions.length) return;
+        const box = el("div", "skill-suggest");
+        box.appendChild(el("div", "", `No installed skill fits this. Found on GitHub (searched “${data.query}”):`));
+        for (const sug of data.suggestions) {
+          const row = el("div", "row");
+          const info = el("span");
+          const a = el("a", "", sug.repo);
+          a.href = sug.url; a.target = "_blank"; a.rel = "noopener noreferrer";
+          info.appendChild(a);
+          const stars = sug.stars >= 1000 ? (sug.stars / 1000).toFixed(1) + "k" : String(sug.stars);
+          info.appendChild(el("span", "meta",
+            `★ ${stars} · ${sug.license} license · ${sug.count} skill${sug.count === 1 ? "" : "s"}: ${sug.skills.join(", ")}`
+            + (sug.description ? ` — ${sug.description}` : "")));
+          const btn = el("button", "btn primary", "Download");
+          btn.type = "button";
+          btn.title = "Downloads only the skill text (Markdown) into data/skills. Nothing is run.";
+          btn.addEventListener("click", async () => {
+            btn.disabled = true;
+            btn.textContent = "Downloading…";
+            try {
+              const res = await fetch("/api/skills/install", {
+                method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ repo: sug.repo }),
+              });
+              const out = await res.json().catch(() => ({}));
+              if (!res.ok) throw new Error(out.detail || "HTTP " + res.status);
+              btn.textContent = "Installed";
+              info.appendChild(el("span", "meta", `Installed ${out.skills.map((n) => "/" + n).join(", ")}. HIVI picks it on its own from now on.`));
+            } catch (e) { btn.disabled = false; btn.textContent = "Download"; addNote("Couldn't install: " + e.message, true); }
+          });
+          row.append(info, btn);
+          box.appendChild(row);
+        }
+        const skip = el("button", "btn", "Not now");
+        skip.type = "button";
+        skip.style.marginTop = "8px";
+        skip.addEventListener("click", () => box.remove());
+        box.appendChild(skip);
+        wrap.appendChild(box);
+      } catch (_) { }
+    }
+    function renderCloud() {
+      cloudChip.hidden = !cloudTarget;
+      $("cloudLabel").textContent = cloudTarget.split("/").slice(1).join("/");
+      cloudChip.title = cloudTarget ? `Chatting with ${cloudTarget}. Click to go back to your local model.` : "";
+      if (cloudSelect.querySelector(`option[value="${CSS.escape(cloudTarget)}"]`)) cloudSelect.value = cloudTarget;
+    }
+    function setCloud(target) {
+      cloudTarget = target || "";
+      try { localStorage.setItem("hivi.cloud", cloudTarget); } catch (_) { }
+      renderCloud();
+    }
+    cloudChip.addEventListener("click", () => { setCloud(""); addNote("Back to your local model."); });
+    cloudSelect.addEventListener("change", () => {
+      setCloud(cloudSelect.value);
+      $("keyStatus").textContent = cloudTarget ? `New messages go to ${cloudTarget}.` : "New messages go to your local model.";
+    });
+    function webCloudHeaders() {
+      const h = {};
+      h["X-HIVI-Web"] = webMode;
+      if (cloudTarget) h["X-HIVI-Cloud"] = cloudTarget;
+      return h;
+    }
+    function renderSources(wrap, value) {
+      if (!value) return;
+      wrap.querySelector(".web-sources")?.remove();
+      const box = el("div", "web-sources");
+      value.split(" ").filter(Boolean).forEach((item, i) => {
+        let title = "", url = "";
+        try { [title, url] = decodeURIComponent(item.replace(/\+/g, " ")).split("\t"); } catch (_) { return; }
+        if (!/^https?:\/\//i.test(url || "")) return;
+        const a = el("a", "", `[${i + 1}] ${title || new URL(url).hostname}`);
+        a.href = url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.title = url;
+        box.appendChild(a);
+      });
+      if (box.childNodes.length) wrap.appendChild(box);
+    }
+    renderWeb();
+    renderCloud();
+
+    /* Skills tab */
+    let skillData = null;
+    async function loadSkills(refresh) {
+      try {
+        const r = await fetch("/api/skills" + (refresh ? "?refresh=1" : ""), { cache: "no-store" });
+        skillData = await r.json();
+        $("skillRoot").textContent = skillData.root || "data/skills";
+        renderSkills();
+      } catch (e) { $("skillStatus").textContent = "Couldn't load skills: " + e.message; }
+    }
+    function renderSkills() {
+      const list = $("skillList");
+      list.innerHTML = "";
+      if (!skillData) return;
+      const on = skillData.skills.filter((s) => s.enabled);
+      const used = on.reduce((n, s) => n + s.chars, 0);
+      $("skillBudget").textContent = on.length
+        ? `${on.length} on · about ${Math.round(used / 4).toLocaleString()} of ${Math.round(skillData.budget / 4).toLocaleString()} tokens. Each one makes every reply read more.`
+        : `None on. ${skillData.skills.length} skills available.`;
+      const q = $("skillSearch").value.trim().toLowerCase();
+      let pack = null;
+      for (const s of skillData.skills) {
+        if (q && !(s.name + " " + s.description + " " + s.pack).toLowerCase().includes(q)) continue;
+        if (s.pack !== pack) {
+          pack = s.pack;
+          list.appendChild(el("div", "skill-pack", pack.replace("_", "/")));
+        }
+        const row = el("div", "skill-row");
+        const label = el("span", "", "/" + s.name);
+        label.appendChild(el("span", "sub", s.description || ""));
+        label.title = s.description || "";
+        const t = el("button", "toggle");
+        t.type = "button";
+        t.setAttribute("role", "switch");
+        t.setAttribute("aria-checked", String(s.enabled));
+        t.setAttribute("aria-label", s.name);
+        t.addEventListener("click", async () => {
+          const want = !s.enabled;
+          t.disabled = true;
+          try {
+            const r = await fetch("/api/skills/toggle", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ id: s.id, enabled: want }),
+            });
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            s.enabled = want;
+            $("skillStatus").textContent = want ? `/${s.name} is on for every chat.` : `/${s.name} is off.`;
+            renderSkills();
+          } catch (e) { $("skillStatus").textContent = "Couldn't change it: " + e.message; t.disabled = false; }
+        });
+        row.append(label, t);
+        list.appendChild(row);
+      }
+    }
+    $("skillSearch").addEventListener("input", renderSkills);
+    $("skillRefresh").addEventListener("click", () => loadSkills(true));
+
+    /* Cloud & keys tab */
+    async function loadKeys() {
+      const status = $("keyStatus");
+      try {
+        const r = await fetch("/api/keys", { cache: "no-store" });
+        const data = await r.json();
+        const list = $("keyList");
+        list.innerHTML = "";
+        for (const p of data.providers) {
+          const row = el("div", "srow");
+          const label = el("span", "", p.label);
+          label.appendChild(el("span", "sub", p.set ? `Saved · ends in ${p.last4}` : `Not set · ${p.kind === "search" ? "web search" : "chat models"}`));
+          const acts = el("div", "key-acts");
+          const field = el("input");
+          field.type = "password";
+          field.autocomplete = "off";
+          field.spellcheck = false;
+          field.placeholder = p.set ? "Replace key" : p.hint;
+          field.setAttribute("aria-label", p.label + " API key");
+          const btns = el("span", "btn-row");
+          btns.style.margin = "0";
+          const save = el("button", "btn primary", "Save");
+          save.type = "button";
+          save.addEventListener("click", async () => {
+            const key = field.value.trim();
+            if (!key) { field.focus(); return; }
+            save.disabled = true;
+            try {
+              const res = await fetch("/api/keys/" + p.id, {
+                method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key }),
+              });
+              if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || "HTTP " + res.status);
+              field.value = "";
+              status.textContent = `${p.label} key saved.`;
+              loadKeys();
+            } catch (e) { status.textContent = e.message; save.disabled = false; }
+          });
+          btns.appendChild(save);
+          if (p.set) {
+            const del = el("button", "btn danger", "Remove");
+            del.type = "button";
+            del.addEventListener("click", async () => {
+              if (!confirm(`Remove the ${p.label} key?`)) return;
+              await fetch("/api/keys/" + p.id, { method: "DELETE" });
+              if (cloudTarget.startsWith(p.id + "/")) setCloud("");
+              status.textContent = `${p.label} key removed.`;
+              loadKeys();
+            });
+            btns.appendChild(del);
+          }
+          acts.append(field, btns);
+          row.append(label, acts);
+          list.appendChild(row);
+        }
+        await loadCloudModels();
+      } catch (e) { status.textContent = "Couldn't load keys: " + e.message; }
+    }
+    async function loadCloudModels() {
+      cloudSelect.innerHTML = "";
+      const local = el("option", "", "Local model (this PC)");
+      local.value = "";
+      cloudSelect.appendChild(local);
+      try {
+        const r = await fetch("/api/cloud/models", { cache: "no-store" });
+        const data = await r.json();
+        for (const [provider, ids] of Object.entries(data.models || {})) {
+          const group = document.createElement("optgroup");
+          group.label = provider;
+          for (const id of ids) {
+            const o = el("option", "", id);
+            o.value = `${provider}/${id}`;
+            group.appendChild(o);
+          }
+          cloudSelect.appendChild(group);
+        }
+        const errs = Object.entries(data.errors || {}).map(([p, e]) => `${p}: ${e}`);
+        if (errs.length) $("keyStatus").textContent = "Couldn't list models for " + errs.join(", ") + ". Check the key.";
+      } catch (_) { }
+      if (cloudTarget && !cloudSelect.querySelector(`option[value="${CSS.escape(cloudTarget)}"]`)) {
+        const o = el("option", "", cloudTarget);
+        o.value = cloudTarget;
+        cloudSelect.appendChild(o);
+      }
+      cloudSelect.value = cloudTarget;
+    }
+
     /* Settings sheet */
     let sheetTab = "memory";
     function openSheet(tab) {
@@ -5779,9 +6216,11 @@
     function selectTab(tab) {
       sheetTab = tab;
       sheet.querySelectorAll(".tabs button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === tab)));
-      ["memory", "soul", "backups"].forEach((t) => { $("tab-" + t).hidden = t !== tab; });
+      ["memory", "soul", "backups", "skills", "keys"].forEach((t) => { $("tab-" + t).hidden = t !== tab; });
       if (tab === "memory") loadMemories();
       if (tab === "backups") loadBackups();
+      if (tab === "skills") loadSkills();
+      if (tab === "keys") loadKeys();
     }
     $("settingsBtn").addEventListener("click", () => openSheet());
     $("sheetClose").addEventListener("click", closeSheet);
