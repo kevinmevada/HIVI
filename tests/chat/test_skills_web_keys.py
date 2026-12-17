@@ -285,7 +285,7 @@ async def test_cloud_chat_uses_the_key_and_drops_llama_fields(monkeypatch):
     monkeypatch.setattr(cloud_chat.httpx, "AsyncClient",
                         lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
     learned = []
-    monkeypatch.setattr(server, "_schedule_extraction", lambda u, r, c: learned.append((u, r)))
+    monkeypatch.setattr(server, "_schedule_extraction", lambda u, r, c, **kw: learned.append((u, r)))
     body = {"model": "local", "stream": True, "id_slot": 0, "cache_prompt": True,
             "chat_template_kwargs": {"enable_thinking": True}, "reasoning_effort": "low",
             "messages": [{"role": "user", "content": "hi"}]}

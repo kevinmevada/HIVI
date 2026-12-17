@@ -2282,6 +2282,165 @@
       resize: vertical;
     }
 
+    .chat-item .when {
+      flex: none;
+      color: var(--label-3);
+      font-size: 11px;
+    }
+
+    .chat-item .rec {
+      flex: none;
+      padding: 0 4px;
+      border: 0.5px solid var(--accent);
+      border-radius: 6px;
+      color: var(--accent);
+      font-size: 10px;
+    }
+
+    .side-more {
+      display: block;
+      width: calc(100% - 16px);
+      margin: 6px 8px;
+      padding: 7px;
+      border: 0.5px solid var(--sep);
+      border-radius: 9px;
+      background: none;
+      color: var(--label-2);
+      font: inherit;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+
+    .mem-filters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 0 0 4px;
+    }
+
+    .mem-filters select {
+      padding: 6px 8px;
+      border: 0.5px solid var(--sep);
+      border-radius: 9px;
+      background: var(--bg);
+      color: var(--label);
+      font: inherit;
+      font-size: 12.5px;
+    }
+
+    .mem-item.off .t {
+      color: var(--label-3);
+    }
+
+    .mem-item .badge.pin {
+      background: var(--accent, #0a84ff);
+      color: #fff;
+    }
+
+    .mem-tasks {
+      margin: 6px 0 10px;
+      padding: 8px 10px;
+      border: 0.5px solid var(--sep);
+      border-radius: 10px;
+      font-size: 13px;
+    }
+
+    .mem-tasks h3 {
+      margin: 0 0 4px;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+
+    .mem-tasks .task {
+      display: flex;
+      gap: 8px;
+      align-items: baseline;
+      padding: 3px 0;
+    }
+
+    .mem-tasks .task .t {
+      flex: 1;
+    }
+
+    .mem-tasks .task .due {
+      color: var(--label-2);
+      font-size: 11.5px;
+    }
+
+    .mem-tasks .task .due.late {
+      color: var(--red, #d33);
+    }
+
+    .mem-tasks .note {
+      margin-top: 4px;
+      color: var(--label-3);
+      font-size: 11.5px;
+    }
+
+    .mem-never {
+      width: 100%;
+      margin: 2px 0 8px;
+      padding: 7px 10px;
+      border: 0.5px solid var(--sep);
+      border-radius: 9px;
+      background: var(--bg);
+      color: var(--label);
+      font: inherit;
+      font-size: 13px;
+    }
+
+    .mem-item .badge {
+      display: inline-block;
+      margin-right: 4px;
+      padding: 0 5px;
+      border-radius: 5px;
+      background: var(--fill);
+      color: var(--label-2);
+      font-size: 10.5px;
+    }
+
+    .mem-item .cat a {
+      color: var(--accent);
+      cursor: pointer;
+      text-decoration: none;
+    }
+
+    .mem-health {
+      margin: 12px 0 0;
+      padding: 10px 12px;
+      border-radius: 11px;
+      background: var(--fill);
+      color: var(--label-2);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+
+    .mem-health .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .why-box {
+      margin-top: 6px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      background: var(--fill);
+      color: var(--label-2);
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .why-box b {
+      color: var(--label);
+      font-weight: 600;
+    }
+
+    .meta button.why {
+      color: var(--accent);
+    }
+
     .mem-empty {
       padding: 26px 0;
       text-align: center;
@@ -3426,6 +3585,17 @@
           <button type="button" class="toggle" id="setAuto" role="switch" aria-checked="true"
             aria-label="Learn from chats"></button>
         </div>
+        <div class="srow">
+          <span>Share memory with cloud models<span class="sub">Off: chats with a cloud model get no profile or
+              recalled memory; your memory never leaves this PC. Temporary chats never use memory.</span></span>
+          <button type="button" class="toggle" id="setCloudMem" role="switch" aria-checked="false"
+            aria-label="Share memory with cloud models"></button>
+        </div>
+        <label class="srow" for="memNever" style="display:block">
+          <span>Never bring up<span class="sub">Words or topics, comma-separated. HIVI won't recall, mention or learn
+              anything about them.</span></span>
+        </label>
+        <input type="text" class="mem-never" id="memNever" placeholder="e.g. my ex, divorce" />
         <div class="btn-row">
           <button type="button" class="btn" id="memAddBtn">Add a memory</button>
           <button type="button" class="btn" id="memExportJson">Export JSON</button>
@@ -3437,8 +3607,27 @@
         </div>
         <input type="search" class="mem-search" id="memSearch" placeholder="Search memories"
           aria-label="Search memories" />
+        <div class="mem-filters">
+          <select id="memCat" aria-label="Category">
+            <option value="">Every category</option>
+          </select>
+          <select id="memTopic" aria-label="Topic">
+            <option value="">Every topic</option>
+          </select>
+          <select id="memShow" aria-label="Which memories">
+            <option value="visible">In use and turned off</option>
+            <option value="active">In use</option>
+            <option value="disabled">Turned off</option>
+            <option value="archived">Archived</option>
+            <option value="superseded">Replaced by a newer fact</option>
+            <option value="all">Everything</option>
+            <option value="pinned">Pinned</option>
+          </select>
+        </div>
+        <div class="mem-tasks" id="memTasks" hidden></div>
         <ul class="mem-list" id="memList"></ul>
         <p class="status-msg" id="memStatus"></p>
+        <div class="mem-health" id="memHealth" aria-live="polite"></div>
       </section>
       <section id="tab-soul" role="tabpanel" hidden>
         <div class="srow">
@@ -4646,6 +4835,13 @@
       meta.appendChild(speed);
       for (const p of parts) meta.appendChild(el("span", "", p));
       if (stopped) meta.appendChild(el("span", "stopped", "Stopped"));
+      if (wrap.dataset.recall && cid) {
+        const why = el("button", "why", `Memory: ${wrap.dataset.recall} · Why?`);
+        why.type = "button";
+        why.title = "What HIVI remembered for this reply, and why";
+        why.addEventListener("click", () => showWhy(wrap, cid));
+        meta.appendChild(why);
+      }
       wrap.appendChild(meta);
       if (nearBottom()) scrollToBottom(true);
     }
@@ -5216,10 +5412,16 @@
         } else if (!r.ok || s.status !== "ready") {
           addNote(`Couldn’t load ${m.name}: ${s.detail || "HTTP " + r.status}`, true);
         } else {
-          // New model, new conversation: the old transcript isn't in its context.
-          messages = [];
-          chatEpoch++;
-          thread.innerHTML = "";
+          // The conversation carries over: every message is sent with the whole chat,
+          // so the new model reads it. Images need a model that can see them: a chat
+          // with pictures starts fresh (it stays in history).
+          const hasImages = messages.some((x) => Array.isArray(x.content) && x.content.some((p) => p.type === "image_url"));
+          if (hasImages && !activeVision) {
+            startNewChat();
+          } else if (messages.length) {
+            chatEpoch++;   // a reply still streaming from the old model must not land here
+            addNote(`Continuing this chat with ${m.name}.`);
+          }
           hideRouteHint();
           userPickedModel = false;
           await refreshOpenAIModel();
@@ -5246,10 +5448,8 @@
         if (restartModelId && models.some((m) => m.id === restartModelId)) {
           modelSelect.value = restartModelId;
         }
-        // Engine is gone, so is its context: go back to the HIVI home screen.
-        messages = [];
-        chatEpoch++;
-        thread.innerHTML = "";
+        // Engine is gone: back to the HIVI home screen. The chat stays in history.
+        startNewChat();
         hideRouteHint();
         setPendingImage(null);
         input.value = "";
@@ -5478,6 +5678,9 @@
         if (mood) parts.push(`mood ${mood}`);
         const recalled = h("X-HIVI-Recalled");
         if (recalled) parts.push(`${recalled} ${recalled === "1" ? "memory" : "memories"} recalled`);
+        const episodes = h("X-HIVI-Recalled-Episodes");
+        if (episodes) parts.push(`${episodes} past ${episodes === "1" ? "chat" : "chats"} recalled`);
+        if (recalled || episodes) wrap.dataset.recall = String(Number(recalled || 0) + Number(episodes || 0));
         const webN = h("X-HIVI-Web");
         if (webN) {
           parts.push(`read ${webN} web ${webN === "1" ? "page" : "pages"}`);
@@ -5689,13 +5892,17 @@
       if (d.getTime() >= start - 30 * day) return "Previous 30 days";
       return d.toLocaleDateString(undefined, { month: "long", year: "numeric" });
     }
-    async function loadChats() {
+    const CHAT_PAGE = 100;
+    let chatsMore = false;
+    async function loadChats(append = false) {
       const q = $("sideSearch").value.trim();
+      const offset = append ? chats.length : 0;
       try {
-        const r = await fetch(`/api/chats?q=${encodeURIComponent(q)}`, { cache: "no-store" });
+        const r = await fetch(`/api/chats?q=${encodeURIComponent(q)}&limit=${CHAT_PAGE}&offset=${offset}`, { cache: "no-store" });
         if (!r.ok) return;
         const d = await r.json();
-        chats = d.chats;
+        chats = append ? chats.concat(d.chats) : d.chats;
+        chatsMore = Boolean(d.more);
         $("sideCount").textContent = d.count ? `${d.count} ${d.count === 1 ? "chat" : "chats"} on this PC` : "";
         $("sideCount").title = "data\\memory\\chats.db";
         renderChats(q);
@@ -5704,7 +5911,7 @@
     function renderChats(q) {
       sideList.innerHTML = "";
       if (!chats.length) {
-        sideList.appendChild(el("li", "side-empty", q ? "No chats match." : "Your chats will show up here. They're saved on this PC after every reply."));
+        sideList.appendChild(el("li", "side-empty", q ? "No chats match." : "Your chats will show up here. They're saved on this PC as soon as you send a message."));
         return;
       }
       let group = null;
@@ -5713,6 +5920,24 @@
         if (g !== group) { group = g; sideList.appendChild(el("li", "side-group", g)); }
         sideList.appendChild(chatRow(c));
       }
+      if (chatsMore && !q) {
+        const li = el("li");
+        const more = el("button", "side-more", "Show older chats");
+        more.type = "button";
+        more.addEventListener("click", () => loadChats(true));
+        li.appendChild(more);
+        sideList.appendChild(li);
+      }
+    }
+    function fmtWhen(ts) {
+      if (!ts) return "";
+      const d = new Date(ts * 1000), now = new Date();
+      if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+      const sameYear = d.getFullYear() === now.getFullYear();
+      return d.toLocaleDateString(undefined, sameYear ? { month: "short", day: "numeric" } : { month: "short", day: "numeric", year: "numeric" });
+    }
+    function fmtFull(ts) {
+      return ts ? new Date(ts * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
     }
     const ICON_PIN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4h6l-.8 6.2 3.3 3.3V15H6.5v-1.5l3.3-3.3z"/><path d="M12 15v5.5"/></svg>';
     function chatRow(c) {
@@ -5723,7 +5948,12 @@
       t.appendChild(el("span", "", c.title));
       if (c.snippet) t.appendChild(el("span", "snip", c.snippet));
       li.appendChild(t);
+      li.title = [c.title, c.summary || "", `${c.message_count} messages${c.model ? " · " + c.model : ""}`,
+        `Started ${fmtFull(c.created_at)} · last message ${fmtFull(c.updated_at)}`,
+        c.recovered ? `Recovered: ${c.recovered}` : ""].filter(Boolean).join("\n");
+      if (c.recovered) li.appendChild(el("span", "rec", "recovered"));
       if (c.pinned) { const p = el("span", "pin"); p.innerHTML = ICON_PIN; li.appendChild(p); }
+      else li.appendChild(el("span", "when", fmtWhen(c.updated_at)));
       const acts = el("span", "acts");
       const mk = (label, icon, fn) => {
         const b = el("button", "icon-btn"); b.type = "button"; b.title = label; b.setAttribute("aria-label", label);
@@ -5735,8 +5965,9 @@
       });
       mk("Rename", '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4l10.5-10.5a2 2 0 0 0 0-2.8l-1.2-1.2a2 2 0 0 0-2.8 0L4 16z"/></svg>', () => renameChat(li, c));
       mk("Delete", '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 11v6M14 11v6M6.5 7l.8 12a1 1 0 0 0 1 .9h7.4a1 1 0 0 0 1-.9l.8-12M9 7V4.5h6V7"/></svg>', async () => {
-        if (!confirm(`Delete “${c.title}”?`)) return;
-        await fetch(`/api/chats/${c.id}`, { method: "DELETE" });
+        if (!confirm(`Delete “${c.title}”? It is removed from history and search for good.`)) return;
+        const forget = confirm("Also forget what HIVI learned only from this chat?\n\nOK: forget it too · Cancel: keep those memories");
+        await fetch(`/api/chats/${c.id}?forget_learned=${forget ? 1 : 0}`, { method: "DELETE" });
         if (c.id === chatId) clearBtn.click();
         loadChats();
       });
@@ -5762,16 +5993,18 @@
       inp.addEventListener("click", (e) => e.stopPropagation());
     }
     async function openChat(id) {
-      if (id === chatId) return;
+      if (id === chatId && messages.length) return;
       if (generating) abortCtrl?.abort();
       try {
         const r = await fetch(`/api/chats/${id}`, { cache: "no-store" });
-        if (!r.ok) return;
+        if (!r.ok) { if (r.status === 404) rememberOpenChat(null); return false; }
         const c = await r.json();
+        flushSaves();
         if (temporary) setTemporary(false);
         messages = c.messages;
         chatEpoch++;
         chatId = c.id;
+        rememberOpenChat(c.id);
         loadedFromHistory = true;
         thread.innerHTML = "";
         hideRouteHint();
@@ -5799,22 +6032,53 @@
         sideList.querySelectorAll(".chat-item").forEach((li) => li.classList.toggle("active", li.dataset.id === id));
         if (innerWidth <= 900) setSideOpen(false);
         input.focus();
-      } catch (_) { }
+        return true;
+      } catch (_) { return false; }
+    }
+    // Saves are per chat: a pending save for one chat is never cancelled by another,
+    // and anything pending is sent when the window closes.
+    const pendingSaves = new Map();   // chat id -> { timer, body }
+    function putChat(id, body, keepalive = false) {
+      const json = JSON.stringify(body);
+      return fetch(`/api/chats/${id}`, {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: json,
+        keepalive: keepalive && json.length < 60000,
+      });
     }
     function saveChatSoon() {
       if (temporary || !messages.some((m) => m.role === "assistant")) return;
-      clearTimeout(saveTimer);
-      const id = chatId, snapshot = messages.slice();
-      saveTimer = setTimeout(async () => {
+      const id = chatId;
+      const body = { messages: messages.slice(), model: activeModelId };
+      const prev = pendingSaves.get(id);
+      if (prev) clearTimeout(prev.timer);
+      const timer = setTimeout(async () => {
+        pendingSaves.delete(id);
         try {
-          await fetch(`/api/chats/${id}`, {
-            method: "PUT", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ messages: snapshot, model: activeModelId }),
-          });
+          await putChat(id, body);
+          rememberOpenChat(id === chatId ? id : undefined);
           if (document.body.classList.contains("side-open")) loadChats();
         } catch (_) { }
       }, 400);
+      pendingSaves.set(id, { timer, body });
     }
+    function flushSaves(keepalive = false) {
+      for (const [id, p] of pendingSaves) {
+        clearTimeout(p.timer);
+        putChat(id, p.body, keepalive).catch(() => { });
+      }
+      pendingSaves.clear();
+    }
+    function rememberOpenChat(id) {
+      if (id === undefined) return;
+      try { if (id) localStorage.setItem("hivi.openChat", id); else localStorage.removeItem("hivi.openChat"); } catch (_) { }
+    }
+    async function restoreOpenChat() {
+      let id = null;
+      try { id = localStorage.getItem("hivi.openChat"); } catch (_) { }
+      if (id && !messages.length && !generating) await openChat(id);
+    }
+    window.addEventListener("pagehide", () => flushSaves(true));
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushSaves(true); });
     let sideSearchTimer = null;
     $("sideSearch").addEventListener("input", () => { clearTimeout(sideSearchTimer); sideSearchTimer = setTimeout(loadChats, 180); });
     $("sideClear").addEventListener("click", async () => {
@@ -6230,7 +6494,7 @@
 
     const SWITCHES = {
       setMemory: "memory_enabled", setAuto: "auto_memory", setPersonality: "personality",
-      setMood: "mood_enabled", setBackup: "backup_enabled"
+      setMood: "mood_enabled", setBackup: "backup_enabled", setCloudMem: "cloud_memory"
     };
     function applySettings(st) {
       memorySettings = st;
@@ -6239,6 +6503,7 @@
       if (document.activeElement !== $("setBackupDir")) $("setBackupDir").value = st.backup_dir || "";
       if (document.activeElement !== $("setBackupKeep")) $("setBackupKeep").value = st.backup_keep ?? 14;
       $("setAuto").disabled = !st.memory_enabled;
+      if (document.activeElement !== $("memNever")) $("memNever").value = (st.never_mention || []).join(", ");
     }
     async function loadSettings() {
       try {
@@ -6264,6 +6529,7 @@
       $(id).addEventListener("click", () => saveSettings({ [key]: $(id).getAttribute("aria-checked") !== "true" }));
     }
     $("setName").addEventListener("change", () => saveSettings({ user_name: $("setName").value.trim() }));
+    $("memNever").addEventListener("change", () => saveSettings({ never_mention: $("memNever").value.split(",").map((x) => x.trim()).filter(Boolean) }));
     $("setBackupDir").addEventListener("change", () => saveSettings({ backup_dir: $("setBackupDir").value.trim() }).then(loadBackups));
     $("setBackupKeep").addEventListener("change", () => saveSettings({ backup_keep: parseInt($("setBackupKeep").value, 10) || 14 }));
 
@@ -6275,16 +6541,147 @@
     }
     async function loadMemories() {
       const q = $("memSearch").value.trim();
+      const cat = $("memCat").value, show = $("memShow").value, topic = $("memTopic").value;
       try {
-        const r = await fetch(`/api/memory?q=${encodeURIComponent(q)}`, { cache: "no-store" });
+        const status = show === "pinned" ? "visible" : show;
+        const r = await fetch(`/api/memory?q=${encodeURIComponent(q)}&category=${encodeURIComponent(cat)}&status=${encodeURIComponent(status)}`, { cache: "no-store" });
         if (!r.ok) throw new Error("HTTP " + r.status);
         const d = await r.json();
-        memItems = d.memories;
+        memItems = d.memories.filter((m) => (show !== "pinned" || m.pinned) && (!topic || m.topic === topic));
+        if ($("memTopic").options.length <= 1) {
+          for (const t of d.topics || []) $("memTopic").appendChild(new Option(t[0].toUpperCase() + t.slice(1), t));
+        }
+        if ($("memCat").options.length <= 1) {
+          for (const c of d.categories) $("memCat").appendChild(new Option(c[0].toUpperCase() + c.slice(1), c));
+        }
         applySettings(d.settings);
-        renderMemories(q);
+        renderMemories(q || cat || topic || show !== "visible");
+        loadMemHealth();
+        loadTasks();
       } catch (e) {
         setMemStatus("Couldn't load memories: " + e.message, true);
       }
+    }
+    $("memCat").addEventListener("change", loadMemories);
+    $("memShow").addEventListener("change", loadMemories);
+    $("memTopic").addEventListener("change", loadMemories);
+    async function loadTasks() {
+      const box = $("memTasks");
+      try {
+        const r = await fetch("/api/memory/tasks?state=open", { cache: "no-store" });
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        const d = await r.json();
+        box.hidden = !d.tasks.length;
+        box.innerHTML = "";
+        if (!d.tasks.length) return;
+        box.appendChild(el("h3", "", `Open tasks (${d.tasks.length})`));
+        const now = Date.now() / 1000;
+        for (const t of d.tasks) {
+          const row = el("div", "task");
+          row.appendChild(el("span", "t", t.text));
+          if (t.due_at) row.appendChild(el("span", "due" + (t.due_at < now ? " late" : ""), (t.due_at < now ? "was due " : "due ") + fmtDate(t.due_at)));
+          for (const [state, label] of [["done", "Done"], ["dropped", "Drop"]]) {
+            const b = el("button", "btn", label); b.type = "button";
+            b.addEventListener("click", async () => {
+              b.disabled = true;
+              const r2 = await fetch(`/api/memory/${t.id}/task`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ state }) });
+              if (r2.ok) loadTasks(); else b.disabled = false;
+            });
+            row.appendChild(b);
+          }
+          box.appendChild(row);
+        }
+        box.appendChild(el("div", "note", d.note));
+      } catch (e) { box.hidden = false; box.textContent = "Couldn't load tasks: " + e.message; }
+    }
+    async function loadMemHealth() {
+      const box = $("memHealth");
+      try {
+        const r = await fetch("/api/memory/status", { cache: "no-store" });
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        const d = await r.json();
+        const ch = d.chats, bs = d.memories.by_status || {}, st = d.stats;
+        const lines = [];
+        lines.push(`<b>What HIVI remembers.</b> ${bs.active || 0} in use${bs.disabled ? `, ${bs.disabled} turned off` : ""}${bs.archived ? `, ${bs.archived} archived` : ""}${bs.superseded ? `, ${bs.superseded} replaced by newer facts` : ""}. ${ch.chats} chats (${ch.messages} messages) searchable as past conversations.`);
+        const back = d.learning_backlog;
+        lines.push(back.chats ? `Still to learn from: ${back.chats} ${back.chats === 1 ? "chat" : "chats"} (${back.messages} messages). HIVI reads them while idle with a local model loaded.` : "Every saved chat has been read for things worth remembering.");
+        lines.push(d.embedding_model ? `Meaning search: ${d.vectors.memories} memories and ${d.vectors.turns} of ${d.vectors.turns_total} messages indexed.` : "Meaning search starts while idle when an embedding model is in Models/Embedding; word search works without it.");
+        const rc = d.recall || {}, qu = d.queue || {};
+        if (rc.calls) lines.push(`Recall: ${rc.calls} messages checked, ${rc.with_memory} given memory, ${rc.abstained} answered "don't know"; ${rc.p50_ms} ms typical, ${rc.p95_ms} ms slow.`);
+        if (st.extract_ok || st.extract_failed) lines.push(`Learning passes: ${st.extract_ok} ok, ${st.extract_failed} failed${(qu.dead_letters || []).length ? `; ${qu.dead_letters.length} chat(s) set aside after repeated failures` : ""}.`);
+        if (d.pressure) lines.push(`Background work is paused: the PC is busy (${d.pressure}).`);
+        if (st.last_action) lines.push(`Last background step: ${st.last_action.what.replace(/_/g, " ")} ${st.last_action.detail ? "(" + st.last_action.detail + ")" : ""} · ${fmtFull(st.last_action.at)}`);
+        box.innerHTML = lines.map((l) => `<div>${l}</div>`).join("");
+        const row = el("div", "row");
+        const run = el("button", "btn", "Tidy up now"); run.type = "button";
+        run.title = "Merge duplicates, settle contradictions and catch up on learning";
+        run.addEventListener("click", async () => {
+          run.disabled = true;
+          try { await fetch("/api/memory/consolidate", { method: "POST" }); } catch (_) { }
+          run.disabled = false; loadMemories();
+        });
+        const rec = el("button", "btn", "Find lost chats"); rec.type = "button";
+        rec.title = "Look in backups and the database journal for conversations missing from history";
+        rec.addEventListener("click", async () => {
+          rec.disabled = true;
+          try {
+            const r1 = await fetch("/api/chats/recover", { method: "POST" });
+            const d1 = await r1.json();
+            if (!d1.found.length) { setMemStatus("No lost conversations found."); return; }
+            const list = d1.found.map((f) => `• ${f.title} (${f.messages} messages, from ${f.source})`).join("\n");
+            if (!confirm(`Found ${d1.found.length} conversation(s) missing from history:\n\n${list}\n\nAdd them back? They are marked "recovered"; nothing else changes.`)) return;
+            const r2 = await fetch("/api/chats/recover", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ apply: true }) });
+            const d2 = await r2.json();
+            setMemStatus(`Recovered ${d2.found.filter((f) => f.restored).length} conversation(s). They're in the chat list.`);
+            loadChats();
+          } catch (e) { setMemStatus("Couldn't search for lost chats: " + e.message, true); }
+          finally { rec.disabled = false; }
+        });
+        row.append(run, rec);
+        box.appendChild(row);
+      } catch (e) {
+        box.textContent = "Couldn't read memory status: " + e.message;
+      }
+    }
+    async function showWhy(wrap, cid) {
+      const old = wrap.querySelector(".why-box");
+      if (old) { old.remove(); return; }
+      const box = el("div", "why-box", "Loading…");
+      wrap.appendChild(box);
+      try {
+        const r = await fetch(`/api/memory/trace?chat=${encodeURIComponent(cid)}`, { cache: "no-store" });
+        const { trace } = await r.json();
+        if (!trace) { box.textContent = "Nothing recorded for this reply."; return; }
+        box.innerHTML = "";
+        box.appendChild(el("div", "", `For “${trace.query.slice(0, 80)}”, HIVI added about ${trace.note_tokens} tokens from memory (${trace.timings_ms.total ?? "?"} ms${trace.vectors ? ", meaning + words" : ", words"}).`));
+        for (const m of trace.memories) {
+          const d = el("div"); d.appendChild(el("b", "", "Fact: ")); d.appendChild(document.createTextNode(`${m.text} — ${m.reasons.join(", ") || "related"}`));
+          box.appendChild(d);
+        }
+        for (const t of trace.tasks || []) {
+          const d = el("div"); d.appendChild(el("b", "", "Task: ")); d.appendChild(document.createTextNode(t.text));
+          box.appendChild(d);
+        }
+        if (trace.abstain) box.appendChild(el("div", "", "Nothing reliable was found, so HIVI was told to say it doesn't remember instead of guessing."));
+        const qd = trace.query || {};
+        const pr = el("div");
+        pr.appendChild(document.createTextNode(qd.chat_project ? `This chat is about project “${qd.chat_project}”: facts from other projects stay out. ` : "This chat isn't tied to a project. "));
+        const chg = el("a", "", qd.chat_project ? "Change" : "Tie to a project"); chg.href = "#";
+        chg.addEventListener("click", async (ev) => {
+          ev.preventDefault();
+          const name = prompt("Project name for this chat (empty: none)", qd.chat_project || "");
+          if (name === null) return;
+          await fetch(`/api/chats/${encodeURIComponent(cid)}/project`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project: name.trim() || null }) });
+          box.remove(); showWhy(wrap, cid);
+        });
+        pr.appendChild(chg); box.appendChild(pr);
+        for (const e of trace.episodes) {
+          const d = el("div"); d.appendChild(el("b", "", "Past chat: "));
+          const a = el("a", "", e.chat_title || "chat"); a.href = "#"; a.addEventListener("click", (ev) => { ev.preventDefault(); openChat(e.chat_id); });
+          d.append(a, document.createTextNode(` (${fmtFull(e.at)}) — ${e.reasons.join(", ")}`));
+          box.appendChild(d);
+        }
+      } catch (e) { box.textContent = "Couldn't load: " + e.message; }
     }
     function fmtDate(ts) {
       if (!ts) return "";
@@ -6303,11 +6700,33 @@
       for (const m of memItems) memList.appendChild(memoryRow(m));
       setMemStatus(`${memItems.length} ${memItems.length === 1 ? "memory" : "memories"}`);
     }
+    const KIND_LABEL = { semantic: "fact", procedural: "instruction", project: "project", prospective: "task" };
+    const STATUS_LABEL = { disabled: "turned off", archived: "archived", superseded: "replaced" };
     function memoryRow(m) {
-      const li = el("li", "mem-item");
+      const li = el("li", "mem-item" + (m.status !== "active" ? " off" : ""));
       li.dataset.id = m.id;
       const text = el("span", "t", m.text);
       const acts = el("span", "acts");
+      const tog = el("button", "icon-btn");
+      const isOn = m.status === "active";
+      tog.type = "button"; tog.title = isOn ? "Turn off (keep, but never use)" : "Use again"; tog.setAttribute("aria-label", tog.title);
+      tog.innerHTML = isOn
+        ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M8 16 16 8"/></svg>'
+        : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
+      tog.addEventListener("click", async () => {
+        const r = await fetch(`/api/memory/${m.id}/status`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status: isOn ? "disabled" : "active" }) });
+        if (r.ok) loadMemories();
+      });
+      acts.appendChild(tog);
+      const pin = el("button", "icon-btn");
+      pin.type = "button"; pin.title = m.pinned ? "Unpin" : "Pin: always use, never fade"; pin.setAttribute("aria-label", pin.title);
+      pin.setAttribute("aria-pressed", String(Boolean(m.pinned)));
+      pin.innerHTML = `<svg viewBox="0 0 24 24" fill="${m.pinned ? "currentColor" : "none"}" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4h6l-1 6 3 3H7l3-3zM12 13v7"/></svg>`;
+      pin.addEventListener("click", async () => {
+        const r = await fetch(`/api/memory/${m.id}/pin`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pinned: !m.pinned }) });
+        if (r.ok) loadMemories();
+      });
+      acts.appendChild(pin);
       const edit = el("button", "icon-btn");
       edit.type = "button"; edit.title = "Edit"; edit.setAttribute("aria-label", "Edit");
       edit.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4l10.5-10.5a2 2 0 0 0 0-2.8l-1.2-1.2a2 2 0 0 0-2.8 0L4 16z"/></svg>';
@@ -6315,12 +6734,37 @@
       del.type = "button"; del.title = "Delete"; del.setAttribute("aria-label", "Delete");
       del.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 11v6M14 11v6M6.5 7l.8 12a1 1 0 0 0 1 .9h7.4a1 1 0 0 0 1-.9l.8-12M9 7V4.5h6V7"/></svg>';
       acts.append(edit, del);
-      const cat = el("span", "cat", `${m.category}${m.origin === "auto" ? " · learned" : m.origin === "import" ? " · imported" : ""}${m.source_title ? " · from “" + m.source_title + "”" : ""} · ${fmtDate(m.updated_at)}`);
+      const cat = el("span", "cat");
+      if (m.pinned) cat.appendChild(el("span", "badge pin", "pinned"));
+      cat.appendChild(el("span", "badge", KIND_LABEL[m.kind] || m.kind || "fact"));
+      if (m.topic && m.topic !== "other") cat.appendChild(el("span", "badge", m.topic));
+      if (m.kind === "prospective" && m.task_state && m.task_state !== "open") cat.appendChild(el("span", "badge", m.task_state));
+      if (STATUS_LABEL[m.status]) cat.appendChild(el("span", "badge", STATUS_LABEL[m.status]));
+      const how = m.origin === "manual" ? "you told HIVI" : m.origin === "import" ? "imported" : m.origin === "rule" ? "you said it plainly" : "learned from a chat";
+      const conf = m.confidence != null ? ` · ${Math.round(m.confidence * 100)}% sure` : "";
+      const seen = m.evidence > 1 ? ` · said in ${m.evidence} chats` : "";
+      cat.appendChild(document.createTextNode(`${m.category} · ${how}${conf}${seen} · added ${fmtDate(m.created_at)}${m.updated_at - m.created_at > 60 ? ", changed " + fmtDate(m.updated_at) : ""}${m.last_used ? ", last used " + fmtDate(m.last_used) : ""}${m.expires_at ? ", until " + fmtDate(m.expires_at) : ""}${m.due_at ? ", due " + fmtDate(m.due_at) : ""}${m.valid_until ? ", true until " + fmtDate(m.valid_until) : ""}${m.project ? " · project " + m.project : ""}`));
+      const srcs = (m.sources || []).filter((s) => s.chat || s.title);
+      if (srcs.length) {
+        cat.appendChild(document.createTextNode(" · from "));
+        srcs.slice(-3).forEach((s, i) => {
+          if (i) cat.appendChild(document.createTextNode(", "));
+          if (s.exists) {
+            const a = el("a", "", `“${s.title || "a chat"}”`);
+            a.title = "Open this chat";
+            a.addEventListener("click", () => { closeSheet(); openChat(s.chat); });
+            cat.appendChild(a);
+          } else cat.appendChild(document.createTextNode(`“${s.title || "a chat"}”${s.chat ? " (deleted)" : ""}`));
+        });
+      }
+      li.title = `Created ${fmtFull(m.created_at)}\nUpdated ${fmtFull(m.updated_at)}`;
       li.append(text, acts, cat);
       edit.addEventListener("click", () => editMemory(li, m));
       del.addEventListener("click", async () => {
         li.style.opacity = "0.4";
-        const r = await fetch(`/api/memory/${m.id}`, { method: "DELETE" });
+        // Deleted for good: its search entry, vector and undo trail go too, and
+        // HIVI won't learn it again from old chats.
+        const r = await fetch(`/api/memory/${m.id}?purge=1`, { method: "DELETE" });
         if (r.ok) { memItems = memItems.filter((x) => x.id !== m.id); renderMemories($("memSearch").value.trim()); }
         else li.style.opacity = "";
       });
@@ -6573,21 +7017,28 @@
       if (lastStatus === "ready" && activeModelId) stopModel();
       else loadSelected();
     });
-    clearBtn.addEventListener("click", () => {
-      if (generating) abortCtrl?.abort();
+    // One place that starts a conversation: a fresh id every time, so a new chat can
+    // never overwrite the one before it (it did when a model was loaded or stopped).
+    function startNewChat() {
+      flushSaves();
       messages = [];
       chatEpoch++;
       chatId = newChatId();
+      rememberOpenChat(null);
       sideList.querySelectorAll(".chat-item.active").forEach((li) => li.classList.remove("active"));
       thread.innerHTML = "";
       hideRouteHint();
       adaptiveHint.textContent = DEFAULT_HINT;
       updateEmpty();
+    }
+    clearBtn.addEventListener("click", () => {
+      if (generating) abortCtrl?.abort();
+      startNewChat();
       input.focus();
     });
 
     updateSendBtn();
-    loadModels().then(refreshStatus).then(refreshHealth).catch(() => refreshStatus());
+    loadModels().then(refreshStatus).then(refreshHealth).catch(() => refreshStatus()).finally(restoreOpenChat);
     updateAllPolling();
     window.addEventListener("focus", () => loadModels().catch(() => { }));
   </script>

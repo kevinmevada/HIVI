@@ -76,3 +76,41 @@ def _gguf_facts_cache_in_tmp(monkeypatch, tmp_path):
         return False
 
     monkeypatch.setattr(gguf_context, "warm", warm_now)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_memory_stores(tmp_path):
+    """Chats and memories written by any test land in tmp, never in the repo's data/.
+
+    The server now saves a chat as soon as a message arrives, so a test that sends
+    an X-HIVI-Chat header without its own store must not reach the real chats.db."""
+    import chat_history
+    import memory_engine
+    import personal_memory as pm
+
+    iso = tmp_path / "_iso"
+    chats = chat_history.ChatStore(iso / "chats.db")
+    chat_history.set_store(chats)
+    own_pm = pm._STORE is None
+    mem = pm.MemoryStore(iso / "memory.db") if own_pm else None
+    if own_pm:
+        pm.set_store(mem)
+    memory_engine.EMBEDDER.base = None
+    memory_engine.EMBEDDER._cache.clear()
+    yield
+    chat_history.set_store(None)
+    chats.close()
+    if own_pm:
+        if pm._STORE is mem:
+            pm.set_store(None)
+        mem.close()
+
+
+@pytest.fixture(autouse=True)
+def _calm_machine(monkeypatch):
+    """Background memory work pauses when the PC is busy (memory_consolidation.pressure).
+    Tests must not depend on this machine's real CPU and RAM; the throttling test
+    sets its own pressure."""
+    import memory_consolidation
+
+    monkeypatch.setattr(memory_consolidation, "pressure", lambda: None)

@@ -187,13 +187,19 @@ def restore_snapshot(name: str, store: pm.MemoryStore | None = None) -> dict[str
                     shutil.copy2(src / "chats.db", chats.path)
                 finally:
                     chat_history.set_store(None)
+                # Chat history never rolls back: conversations newer than the snapshot
+                # (kept in the safety snapshot just taken) are merged back in.
+                safety_chats = root / safety["name"] / "chats.db"
+                if safety_chats.is_file():
+                    merged = chat_history.store().merge_from(safety_chats)
             if (src / "configs").is_dir():
                 shutil.copytree(src / "configs", _configs_dir(), dirs_exist_ok=True)
             if (src / "haie").is_dir():
                 shutil.copytree(src / "haie", _haie_dir(), dirs_exist_ok=True)
         finally:
             store.reopen()
-    return {"restored": name, "safety_snapshot": safety["name"], "memories": store.count()}
+    return {"restored": name, "safety_snapshot": safety["name"], "memories": store.count(),
+            "chats_kept": merged if "merged" in locals() else None}
 
 
 # --------------------------------------------------------------------------- #

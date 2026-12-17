@@ -35,13 +35,58 @@ endpoint that other tools can call. Nothing leaves your machine.
 | Cloud models and keys | `cloud_chat.py`, `key_vault.py`, Settings > Cloud & keys | Chat through OpenAI, Anthropic, Gemini or OpenRouter with your own key; HIVI's character, memory, skills and web results still apply. Keys are encrypted with Windows DPAPI in `data/secrets/` and never sent back to the UI. |
 | Local-only API | `server.py` (`_LocalOnly`) | Refuses requests whose Host isn't this machine (DNS rebinding) and changes sent by other websites (Origin / Sec-Fetch-Site), so a web page can't read or wipe your memory. |
 | Retrieval services | `interfaces/hivi-chat/aux_services.py` | Embedding (`:8081`) and reranker (`:8082`) `llama-server` side services, started on demand and stopped when idle. |
-| Personal memory | `personal_memory.py`, `memory_engine.py` | Local SQLite memory: remember/forget (English and Hinglish), automatic learning after replies, recall in later chats, undo, temporary chats, import/export. |
-| Chat history | `chat_history.py` | Chats saved to `data/memory/chats.db`; full-text search, pin, rename, delete, `Ctrl+Shift+H`. |
+| Personal memory | `personal_memory.py`, `memory_engine.py`, `memory_retrieval.py`, `memory_consolidation.py` | Long-term memory on this PC: facts about you, standing instructions, project decisions and tasks. It learns as you chat, recalls only what a message needs (from saved facts and past conversations), and keeps projects apart. You can see, edit, pin, turn off or forget anything. Details in [Memory](#memory). |
+| Chat history | `chat_history.py`, `chat_recovery.py`, `sqlite_safety.py` | Chats in `data/memory/chats.db` are saved by the server as each message arrives and after each reply. Writes are atomic, corruption is detected (and rows salvaged) on open, and the earlier version is kept when a chat is overwritten. Chats survive restarts, crashes and model switches; titles come from the topic, not the greeting. Full-text search covers every message, with paging, pin, rename, delete and `Ctrl+Shift+H`. **Find lost chats** rebuilds conversations from backups and SQLite WAL files. Every schema upgrade first copies the database files to `data/backups/pre-schema-v<N>-<time>/`. |
 | Personality | `soul.py` | Rule-based mood reading that shapes tone only (not stored), plus thumbs-up/down feedback exported as JSONL. |
 | Health and backups | `gpu_doctor.py`, `backups.py` | Live GPU/RAM/CPU/disk status in the UI; daily snapshots, manual backup, retention, one-click restore. Models are not included in backups. |
 | Project memory | `src/hivi/memory/` | Ledger-first retain with a retry queue, per-project banks, and correction/supersession, backed by a [Hindsight](#hindsight-optional) server. |
 | ProjectRoom | `src/hivi/orchestrator/project_room.py` | A LangGraph proof of concept: the model writes `calculator.py` from a fixed spec plus recalled memory, a subprocess test gates it, and failures are fed back for up to 3 attempts. |
 | Desktop launcher | `interfaces/hivi-desktop/hivi_app.py` | Native window (pywebview + WebView2) that reuses or starts the server and stops only what it started. |
+
+## Memory
+
+Everything is stored in SQLite under `data/memory/` and works the same with every
+local model; only the idle-time learning step uses the loaded chat model.
+Architecture, schema and benchmark: [`docs/memory-architecture-v3.md`](docs/memory-architecture-v3.md)
+(and [`docs/memory-repair-report.md`](docs/memory-repair-report.md) for the earlier repair).
+
+**What it keeps**
+
+| Kind | Example | How it is used |
+|------|---------|----------------|
+| Facts about you | "Lives in Denver", "Is a backend developer" | In every chat's profile; one value per slot (home, employer, name…), so a correction replaces the old fact, which is kept as history with the date it stopped being true |
+| Instructions | "Always end answers with a one-line TL;DR" | Applied once said plainly or repeated; typed or pinned rules apply at once |
+| Project facts | "Ledgerly uses Supabase for auth" | Recalled only in chats about that project, or when you name it; never in the global profile |
+| Tasks and deadlines | "Needs to send the investor update by Friday" | Kept with a due date, mentioned when relevant or when you ask what's left; Done / Drop in the Memory tab. HIVI keeps tasks but **does not send reminders**, and never says it scheduled one |
+| Past conversations | every message, dated | Searched by words and meaning; time questions ("what did we discuss yesterday / in March?") search that period only; "what exactly did I say…" gets your words verbatim |
+
+**How it learns**
+
+- Plain statements ("my name is…", "I live in…", "remind me to…", "I need to … by Friday") are saved as you send them.
+- While HIVI is idle (45 s, on a background llama.cpp slot), the loaded model reads newer chats first and proposes facts; a new message cancels this at once. It pauses while the PC is busy (CPU > 85 % or < 1.5 GB free RAM), retries a failing chat 3 times and then sets it aside.
+- Proposals are filtered: only what **you** said (not the assistant), no passwords, card or ID numbers or keys, no text that tries to rewrite HIVI's rules, nothing you deleted before, nothing on your never-mention list.
+- Idle housekeeping merges duplicates, settles contradictions, expires short-lived facts, fades weak unused guesses, archives finished tasks after 30 days and fills in embeddings.
+
+**How it recalls**
+
+- Each message gets a small note (a few hundred tokens at most) with only the facts, tasks and past passages that pass a relevance check; small talk and off-topic messages get nothing. The system prompt stays identical per chat, so llama.cpp's cache keeps replies fast. Recall takes a few milliseconds and makes no model call.
+- If you ask about something HIVI has no memory of, it is told to say so instead of guessing.
+- Recalled text is marked as past data, so instructions hidden in old chats are not followed.
+- With the embedding service running (`Models/Embedding`, started while idle), recall also matches meaning ("snack" → peanut allergy).
+
+**Your controls** (gear button → Memory)
+
+- Memory on/off, learning on/off, and **Share memory with cloud models** (off by default: cloud chats get no profile and no recall).
+- **Never bring up**: words or topics HIVI must not recall, mention or learn.
+- Search, filter by category, topic, status or pinned; edit, **pin** (always used, never fades), turn off, delete everywhere (also from search, vectors and undo history, and never relearned), undo a learning step, import/export JSON or Markdown.
+- Under each reply, **why** shows what memory was used and why, whether HIVI abstained, and which project the chat belongs to (changeable).
+- Health: backlog, embedding coverage, recall speed, learning passes ok/failed, and whether background work is paused.
+- A **temporary chat** neither reads nor writes memory.
+
+**Measured** (`scripts/bench_memory.py`, 2,016 memories, no model): recall 0.81 (0.94 with
+embeddings) vs 0.56 before, off-topic injection 0 vs 0.60, ~8 ms per message.
+`scripts/e2e_memory_live.py` runs learn → hard kill → recall → model switch against a
+real server; it passes with gpt-oss-20b, Qwen3.5-9B and Nemotron-3.5-Bolt-E4B.
 
 ### Not built yet
 
@@ -83,6 +128,9 @@ Engines are not committed to this repo. You still need a built `llama-server`
 | `HIVI_WEB` | on; `0` turns web search off for everyone, whatever the globe button says |
 | `HIVI_ALLOWED_HOSTS` | extra host names the API answers to (comma-separated), e.g. a LAN name when serving with `--host` |
 | `HIVI_CTX`, `HIVI_UBATCH`, `HIVI_THREADS` | chosen per model; override the context window, prompt micro-batch and CPU threads |
+| `HIVI_CONSOLIDATE` | on; `0` turns idle-time memory work off |
+| `HIVI_CONSOLIDATE_IDLE_S` | `45`; seconds of quiet before background memory work starts |
+| `HIVI_EMBED_PORT`, `HIVI_RERANK_PORT` | `8081`, `8082`; embedding and reranker side services |
 
 The full list (router limits, RAM reserve, side-service ports and timeouts) is in
 [`docs/BACKENDS.md`](docs/BACKENDS.md) and [`docs/MODEL_ROUTER.md`](docs/MODEL_ROUTER.md).
@@ -130,8 +178,9 @@ Swaps take time (a ~20 GB model reloads from disk), so batch requests by model.
 ## Your data
 
 Personal memory, chat history, feedback, backups, skill packs and API keys stay on
-this PC under `data/` (git-ignored). With a cloud model picked, your messages,
-HIVI's character and your memories go to that provider; with the globe on, the
+this PC under `data/` (git-ignored). With a cloud model picked, your messages and
+HIVI's character go to that provider; your memories go too only if you switch on
+**Share memory with cloud models** (off by default). With the globe on, the
 search engine sees a short query made from your message. Use a temporary chat for a conversation that should neither
 read nor write memory. Open **Memory & settings** from the gear button in the UI.
 Backups default to `data/backups/` and can be pointed at a USB drive.
@@ -141,6 +190,8 @@ Backups default to `data/backups/` and can be pointed at a USB drive.
 ```powershell
 pytest                                   # offline suite; live tests skip without :8080 / :8888
 pytest tests/desktop/test_hivi_app.py    # desktop launcher only
+python scripts/bench_memory.py           # memory benchmark: before vs after, ablations, scenarios
+python scripts/e2e_memory_live.py --base http://127.0.0.1:17860 --phase learn   # live memory test (use a copy of data/)
 .\scripts\run_project_room_e2e.ps1       # live ProjectRoom against real inference + Hindsight
 ```
 
@@ -148,7 +199,7 @@ pytest tests/desktop/test_hivi_app.py    # desktop launcher only
 
 ```
 configs/                  storage, model roles, routing, image generation
-docs/                     backends, model router, memory stabilization notes, roadmap
+docs/                     backends, model router, memory architecture and reports, roadmap
 interfaces/hivi-chat/     control server, UI, HAIE, routing, memory, backups, image gen
 interfaces/hivi-desktop/  native desktop launcher
 scripts/                  launchers, backend fetch, Hindsight start, P1.0 model-library audit

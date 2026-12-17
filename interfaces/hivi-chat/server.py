@@ -23,6 +23,7 @@ import auto_context
 import aux_services
 import backups
 import chat_history
+import chat_recovery
 import cloud_chat
 import context_budget
 import gpu_doctor
@@ -31,6 +32,7 @@ import image_gen
 import image_server
 import key_vault
 import long_answers
+import memory_consolidation
 import memory_engine
 import model_router
 import pasted
@@ -38,6 +40,7 @@ import skill_finder
 import personal_memory as pm
 import skills
 import soul
+import sqlite_safety
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
@@ -76,8 +79,12 @@ HERE = Path(__file__).resolve().parent
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     backups.start_scheduler()
+    _wire_consolidator()
+    if os.environ.get("HIVI_CONSOLIDATE", "1") != "0":
+        memory_consolidation.CONSOLIDATOR.start()
     yield
     memory_engine.EXTRACTOR.cancel()
+    await memory_consolidation.CONSOLIDATOR.stop()
     await _close_backend_client()
     await asyncio.to_thread(image_server.SERVER.stop)
     # Side services are HIVI-owned processes; don't leave them running.
@@ -963,6 +970,7 @@ async def api_health():
         "warnings": warnings,
         "level": level,
         "sampled_at": time.time(),
+        "storage_recovered": sqlite_safety.recoveries(),
     }
 
 
@@ -1499,6 +1507,105 @@ def _chat_profile(chat_id: str | None, build: Callable[[], str]) -> str:
     return _PROFILES[chat_id]
 
 
+# What memory each chat's last message saw, and why (GET /api/memory/trace).
+_TRACES: dict[str, dict[str, Any]] = {}
+_BACKGROUND: set[asyncio.Task] = set()
+
+
+def _background(coro) -> None:
+    task = asyncio.get_running_loop().create_task(coro)
+    _BACKGROUND.add(task)
+    task.add_done_callback(_BACKGROUND.discard)
+
+
+def _remember_trace(chat_id: str | None, query: str, res: Any, profile: str) -> None:
+    key = chat_id or "_"
+    _TRACES[key] = {"at": time.time(), "query": query[:300], "profile_tokens": (len(profile) + 3) // 4,
+                    "note_tokens": res.tokens, **res.to_dict()}
+    while len(_TRACES) > 100:
+        _TRACES.pop(next(iter(_TRACES)))
+
+
+def _project_display(lower: str) -> str:
+    """A project name as the user's memories spell it ("Ledgerly", not "ledgerly")."""
+    for m in pm.store().active():
+        if m.get("project") and m["project"].lower() == lower:
+            return m["project"]
+    return lower
+
+
+def _forget_traces(memory_id: int | None = None, chat_id: str | None = None) -> None:
+    """A deleted memory or chat leaves no copy in the explain view."""
+    for key in list(_TRACES):
+        t = _TRACES[key]
+        if chat_id and (key == chat_id or any(e.get("chat_id") == chat_id for e in t.get("episodes", []))):
+            _TRACES.pop(key, None)
+        elif memory_id is not None and any(m.get("memory_id") == memory_id
+                                           for m in [*t.get("memories", []), *t.get("tasks", [])]):
+            _TRACES.pop(key, None)
+
+
+# Activity: idle-time memory work waits for HIVI to be quiet for a while.
+_ACTIVITY = {"at": 0.0}
+
+
+def _note_activity() -> None:
+    _ACTIVITY["at"] = time.time()
+    memory_consolidation.CONSOLIDATOR.cancel_inflight()
+
+
+def _memory_idle() -> bool:
+    if time.time() - _ACTIVITY["at"] < memory_consolidation.IDLE_S:
+        return False
+    if GATE.foreground or not GATE.is_open or memory_engine.EXTRACTOR.busy() or IMAGE_GPU.busy:
+        return False
+    return STATE.status in ("ready", "idle")
+
+
+def _local_model() -> str | None:
+    return STATE.model_id if STATE.status == "ready" and STATE.model_id else None
+
+
+def _wire_consolidator() -> None:
+    c = memory_consolidation.CONSOLIDATOR
+    c.is_idle = _memory_idle
+    c.local_model = _local_model
+    c.backend_base = lambda: f"http://127.0.0.1:{_own_port()}"
+    c.bg_enter = lambda: GATE.enter(30.0, background=True)
+    c.bg_leave = lambda: GATE.leave(background=True)
+
+
+def _persist_arrival(ctx: dict[str, Any], convo: list[dict[str, Any]], model: str | None) -> None:
+    """Save the conversation the moment a message arrives: a crash mid-reply
+    no longer loses the user's message."""
+    try:
+        chat_history.store().save(ctx["chat_id"], convo, model=model, title=ctx.get("title"), source="server")
+    except Exception as e:  # never fail a chat because history could not be written
+        print(f"[hivi] could not save chat {ctx['chat_id']}: {e}", flush=True)
+
+
+def _persist_reply(ctx: dict[str, Any], convo: list[dict[str, Any]], reply_text: str,
+                   model: str | None) -> None:
+    text = re.sub(r"<think>[\s\S]*?</think>", "", reply_text or "").strip()
+    if not text:
+        return
+    try:
+        chat_history.store().append_reply(ctx["chat_id"], convo, {"role": "assistant", "content": text},
+                                          model=model)
+    except Exception as e:
+        print(f"[hivi] could not save reply for {ctx['chat_id']}: {e}", flush=True)
+
+
+def _after_reply(user_text: str, reply_text: str, ctx: dict[str, Any],
+                 convo: list[dict[str, Any]] | None, model: str | None) -> None:
+    if convo and ctx.get("chat_id"):
+        try:
+            _background(asyncio.to_thread(_persist_reply, ctx, convo, reply_text, model))
+        except RuntimeError:
+            _persist_reply(ctx, convo, reply_text, model)
+    _schedule_extraction(user_text, reply_text, ctx, start=len(convo) - 1 if convo else None)
+
+
 def _with_turn_note(msgs: list[Any], note: str) -> list[Any]:
     """Put the note at the end of the newest user message, after the user's own words.
 
@@ -1534,25 +1641,41 @@ async def _prepare_chat(body: dict[str, Any], ctx: dict[str, Any], *,
     # Mood and recall read the user's own words, not what they pasted.
     signal_text = context_budget.trim_for_signals(user_text)
     headers: dict[str, str] = {}
-    use_memory = bool(settings["memory_enabled"]) and not ctx["temporary"]
+    # Cloud models see memory only when the user allowed it (Settings → Memory).
+    use_memory = (bool(settings["memory_enabled"]) and not ctx["temporary"]
+                  and not (ctx.get("cloud") and not settings.get("cloud_memory")))
     profile = ""
     recalled = ""
     if use_memory:
-        items = await asyncio.to_thread(store.all)
+        items = await asyncio.to_thread(store.active)
+        never = settings.get("never_mention") or []
+        items = [m for m in items if not pm.blocked_by(m["text"], never)]
         chosen = pm.profile_memories(items)
+        rules = pm.instruction_memories(items)
 
         def build_profile() -> str:
-            return pm.profile_block(chosen, settings.get("user_name") or "")
+            return pm.profile_block(chosen, settings.get("user_name") or "", instructions=rules)
 
         profile = _chat_profile(ctx["chat_id"], build_profile)
         if note:
-            chosen_ids = {m["id"] for m in chosen}
-            hits = [m for m in await memory_engine.RECALL.for_message(signal_text)
-                    if m["id"] not in chosen_ids and m["text"] not in profile]
-            if hits:
-                recalled = ("Also relevant to this message, from earlier chats:\n"
-                            + "\n".join(f"- {m['text']}" for m in hits))
-                headers["X-HIVI-Recalled"] = str(len(hits))
+            skip = {m["id"] for m in chosen} | {m["id"] for m in rules}
+            res = await memory_engine.RECALL.context(signal_text, chat_id=ctx["chat_id"], exclude_ids=skip)
+            res.memories = [h for h in res.memories if h.text not in profile]
+            recalled = res.note()
+            q = res.query
+            if (q is not None and ctx["chat_id"] and not q.project and len(q.named_projects) == 1
+                    and not q.all_projects):
+                # The chat is about this project from now on: recall stays inside it.
+                _background(asyncio.to_thread(chat_history.store().set_project, ctx["chat_id"],
+                                              _project_display(next(iter(q.named_projects)))))
+            if res.memories:
+                headers["X-HIVI-Recalled"] = str(len(res.memories))
+            if res.episodes:
+                headers["X-HIVI-Recalled-Episodes"] = str(len(res.episodes))
+            _remember_trace(ctx["chat_id"], signal_text, res, profile)
+            used = [h.memory_id for h in [*res.memories, *res.tasks] if h.memory_id]
+            if used:
+                _background(asyncio.to_thread(store.touch, used))
     elif settings.get("user_name") and not ctx["temporary"]:
         profile = pm.profile_block([], settings["user_name"])
     mood = soul.read_mood(signal_text) if settings["mood_enabled"] and note else None
@@ -1587,7 +1710,10 @@ async def _prepare_chat(body: dict[str, Any], ctx: dict[str, Any], *,
     return out, headers
 
 
-def _schedule_extraction(user_text: str, reply_text: str, ctx: dict[str, Any]) -> None:
+def _schedule_extraction(user_text: str, reply_text: str, ctx: dict[str, Any], *,
+                         start: int | None = None) -> None:
+    """Learn from one finished exchange. ``start``: index of its user message in the
+    saved chat, to move the chat's learning watermark when the pass succeeds."""
     if ctx["temporary"] or not user_text or not reply_text.strip():
         return
     try:
@@ -1610,14 +1736,31 @@ def _schedule_extraction(user_text: str, reply_text: str, ctx: dict[str, Any]) -
         settings = await asyncio.to_thread(pm.store().settings)
         if not (settings["memory_enabled"] and settings["auto_memory"]):
             return
+        # Explicit statements ("from now on…", "my name is…") are learned at once, no GPU.
+        ev = await asyncio.to_thread(memory_engine.learn_by_rules, pm.store(), user_text,
+                                     chat_id=ctx["chat_id"], chat_title=ctx["title"])
+        memory_engine.EXTRACTOR.note(ctx["chat_id"], ev)
+        if not STATE.model_id:
+            return      # a cloud reply: the background pass needs a local model (catches up later)
         if not await GATE.enter(30.0, background=True):
             return
+
+        def learned() -> None:
+            cid = ctx["chat_id"]
+            if not cid or start is None:
+                return
+            st = chat_history.store()
+            chat = st.get(cid)
+            # Only move the watermark if everything before this exchange was read.
+            if chat and chat["learned_upto"] >= start:
+                st.mark(cid, learned_upto=min(chat["message_count"], start + 2))
+
         try:
             await memory_engine.EXTRACTOR.run(
                 backend_base=f"http://127.0.0.1:{_own_port()}", model=STATE.model_id or "local",
                 user_text=user_text, reply_text=reply_text, chat_id=ctx["chat_id"],
                 chat_title=ctx["title"], user_name=settings.get("user_name") or "",
-                wait_idle=wait_idle,
+                wait_idle=wait_idle, on_done=learned,
             )
         finally:
             GATE.leave(background=True)
@@ -1632,14 +1775,124 @@ def _own_port() -> int:
     return _OWN_PORT["value"]
 
 
+def _memory_view(m: dict[str, Any]) -> dict[str, Any]:
+    """A memory as the UI shows it: why HIVI has it and where it came from."""
+    out = dict(m)
+    chats = chat_history.store()
+    srcs = []
+    for src in m.get("sources") or ([{"chat": m.get("source_chat"), "title": m.get("source_title"),
+                                      "at": m.get("created_at")}] if m.get("source_chat") else []):
+        cid = src.get("chat")
+        srcs.append({**src, "exists": bool(cid) and chats.get(cid) is not None})
+    out["sources"] = srcs
+    return out
+
+
 @app.get("/api/memory")
-async def api_memory(q: str = ""):
+async def api_memory(q: str = "", status: str = "visible", category: str = "", kind: str = ""):
     store = pm.store()
-    items = await asyncio.to_thread(store.all, q)
+    if status not in ("visible", "all", *pm.STATUSES):
+        raise HTTPException(400, "unknown status")
+    items = await asyncio.to_thread(store.all, q, status=None if status == "all" else status,
+                                    category=category or None, kind=kind or None)
+    items = await asyncio.to_thread(lambda: [_memory_view(m) for m in items])
     settings = await asyncio.to_thread(store.settings)
     return {"memories": items, "count": len(items), "settings": settings,
-            "categories": list(pm.CATEGORIES), "feedback": store.feedback_stats(),
+            "categories": list(pm.CATEGORIES), "kinds": list(pm.KINDS), "statuses": list(pm.STATUSES),
+            "topics": list(pm.TOPICS),
+            "counts": await asyncio.to_thread(store.counts), "feedback": store.feedback_stats(),
             "learning": memory_engine.EXTRACTOR.busy()}
+
+
+@app.post("/api/memory/{memory_id}/status")
+async def api_memory_status(memory_id: int, request: Request):
+    body = await request.json()
+    status = str(body.get("status") or "")
+    if status not in pm.STATUSES:
+        raise HTTPException(400, f"status must be one of {', '.join(pm.STATUSES)}")
+    mem = await asyncio.to_thread(pm.store().set_status, memory_id, status)
+    if mem is None:
+        raise HTTPException(404, "no such memory")
+    return {"status": "ok", "memory": mem}
+
+
+@app.post("/api/memory/{memory_id}/pin")
+async def api_memory_pin(memory_id: int, request: Request):
+    body = await request.json() if int(request.headers.get("content-length") or 0) else {}
+    mem = await asyncio.to_thread(pm.store().pin, memory_id, bool((body or {}).get("pinned", True)))
+    if mem is None:
+        raise HTTPException(404, "no such memory")
+    _PROFILES.clear()       # the profile changes on the next message of every chat
+    return {"status": "ok", "memory": mem}
+
+
+@app.post("/api/memory/{memory_id}/task")
+async def api_memory_task(memory_id: int, request: Request):
+    """Prospective memory: mark a task done, dropped or open again, or move its due date."""
+    body = await request.json()
+    state = str(body.get("state") or "")
+    if state not in pm.TASK_STATES:
+        raise HTTPException(400, f"state must be one of {', '.join(pm.TASK_STATES)}")
+    due = body.get("due_at")
+    try:
+        due = float(due) if due not in (None, "") else None
+    except (TypeError, ValueError):
+        raise HTTPException(400, "due_at must be a unix time") from None
+    mem = await asyncio.to_thread(pm.store().set_task, memory_id, state, due_at=due)
+    if mem is None:
+        raise HTTPException(404, "no such task")
+    return {"status": "ok", "memory": mem}
+
+
+@app.get("/api/memory/tasks")
+async def api_memory_tasks(state: str = "open"):
+    if state not in ("all", *pm.TASK_STATES):
+        raise HTTPException(400, "unknown state")
+    items = await asyncio.to_thread(pm.store().tasks, None if state == "all" else state)
+    return {"tasks": items, "scheduler": False,
+            "note": "HIVI keeps these as memory and mentions them when relevant; it does not send reminders."}
+
+
+@app.post("/api/chats/{chat_id}/project")
+async def api_chat_project(chat_id: str, request: Request):
+    """Tie a chat to a project (recall then stays inside it) or untie it."""
+    body = await request.json()
+    ok = await asyncio.to_thread(chat_history.store().set_project, chat_id, body.get("project") or None)
+    if not ok:
+        raise HTTPException(404, "no such chat")
+    return {"status": "ok", "project": await asyncio.to_thread(chat_history.store().project_of, chat_id)}
+
+
+@app.get("/api/memory/trace")
+async def api_memory_trace(chat: str = ""):
+    """What the last message of a chat was given from memory, and why."""
+    return {"trace": _TRACES.get(chat or "_")}
+
+
+@app.get("/api/memory/search")
+async def api_memory_search(q: str = "", chat: str = ""):
+    """Everything HIVI would recall for ``q``: facts and past conversations."""
+    if not q.strip():
+        return {"memories": [], "episodes": []}
+    res = await memory_engine.RECALL.context(q, chat_id=chat or None)
+    return res.to_dict()
+
+
+@app.get("/api/memory/status")
+async def api_memory_status_all():
+    return await asyncio.to_thread(memory_consolidation.CONSOLIDATOR.status)
+
+
+@app.post("/api/memory/consolidate")
+async def api_memory_consolidate(request: Request):
+    """Run one consolidation pass now (cheap jobs always; model work only when idle)."""
+    body = await request.json() if int(request.headers.get("content-length") or 0) else {}
+    c = memory_consolidation.CONSOLIDATOR
+    if c.running:
+        return {"status": "busy"}
+    done = await c.tick(model_jobs=bool((body or {}).get("model", True)) and _memory_idle(),
+                        embed_jobs=bool((body or {}).get("embed", True)))
+    return {"status": "done", "done": done, **await asyncio.to_thread(c.status)}
 
 
 @app.post("/api/memory")
@@ -1670,11 +1923,17 @@ async def api_memory_update(memory_id: int, request: Request):
 
 
 @app.delete("/api/memory/{memory_id}")
-async def api_memory_delete(memory_id: int):
-    old = await asyncio.to_thread(pm.store().delete, memory_id)
+async def api_memory_delete(memory_id: int, purge: int = 0):
+    """Delete a memory: its row, search entry and vector. ``purge=1`` also erases
+    its undo trail and keeps HIVI from learning it again from old chats."""
+    old = await asyncio.to_thread(pm.store().delete, memory_id, purge=bool(purge))
     if old is None:
         raise HTTPException(404, "no such memory")
-    return {"status": "deleted", "memory": old}
+    _forget_traces(memory_id=memory_id)
+    for cid, ev in list(memory_engine.EXTRACTOR.events.items()):
+        if any(m.get("id") == memory_id for m in ev.added + ev.updated):
+            del memory_engine.EXTRACTOR.events[cid]
+    return {"status": "deleted", "memory": old, "purged": bool(purge)}
 
 
 @app.post("/api/memory/delete-all")
@@ -1684,6 +1943,7 @@ async def api_memory_delete_all(request: Request):
         raise HTTPException(400, "send {\"confirm\": \"DELETE\"}")
     n = await asyncio.to_thread(pm.store().delete_all)
     memory_engine.EXTRACTOR.events.clear()
+    _TRACES.clear()
     return {"status": "deleted", "count": n}
 
 
@@ -1804,17 +2064,56 @@ async def api_backups_restore(request: Request):
 
 
 @app.get("/api/chats")
-async def api_chats(q: str = ""):
+async def api_chats(q: str = "", limit: int = 100, offset: int = 0):
     st = chat_history.store()
-    return {"chats": await asyncio.to_thread(st.search if q.strip() else st.list, *((q,) if q.strip() else ())),
-            "count": await asyncio.to_thread(st.count)}
+    limit = max(1, min(500, limit))
+    if q.strip():
+        chats = await asyncio.to_thread(st.search, q, limit)
+    else:
+        chats = await asyncio.to_thread(st.list, limit, max(0, offset))
+    count = await asyncio.to_thread(st.count)
+    return {"chats": chats, "count": count, "offset": offset,
+            "more": (not q.strip()) and offset + len(chats) < count}
+
+
+@app.post("/api/chats/recover")
+async def api_chats_recover(request: Request):
+    """Look for conversations lost from history (backups, WAL) and, with
+    {"apply": true}, add them back as new chats marked "recovered"."""
+    body = await request.json() if int(request.headers.get("content-length") or 0) else {}
+    report = await asyncio.to_thread(chat_recovery.recover, chat_history.store(),
+                                     apply=bool((body or {}).get("apply")))
+    return report
+
+
+@app.get("/api/chats/{chat_id}/versions")
+async def api_chat_versions(chat_id: str):
+    return {"versions": await asyncio.to_thread(chat_history.store().versions, chat_id)}
+
+
+@app.post("/api/chats/{chat_id}/versions/{version_id}/restore")
+async def api_chat_version_restore(chat_id: str, version_id: int):
+    """Bring an earlier version back as its own chat (the current one stays)."""
+    st = chat_history.store()
+    v = await asyncio.to_thread(st.version_messages, version_id)
+    if v is None or v["chat_id"] != chat_id:
+        raise HTTPException(404, "no such version")
+    new_id = f"{chat_id[:40]}-v{version_id}"
+    ok = await asyncio.to_thread(st.import_chat, new_id, v["messages"], title=v.get("title"), model=None,
+                                 created_at=v["saved_at"], updated_at=v["saved_at"],
+                                 recovered=f"earlier version of chat {chat_id}")
+    if not ok:
+        raise HTTPException(409, "already restored")
+    return {"status": "restored", "id": new_id}
 
 
 @app.get("/api/chats/{chat_id}")
 async def api_chat_get(chat_id: str):
-    chat = await asyncio.to_thread(chat_history.store().get, chat_id)
+    st = chat_history.store()
+    chat = await asyncio.to_thread(st.get, chat_id)
     if chat is None:
         raise HTTPException(404, "no such chat")
+    _background(asyncio.to_thread(st.touch_opened, chat_id))
     return chat
 
 
@@ -1846,10 +2145,19 @@ async def api_chat_patch(chat_id: str, request: Request):
 
 
 @app.delete("/api/chats/{chat_id}")
-async def api_chat_delete(chat_id: str):
+async def api_chat_delete(chat_id: str, forget_learned: int = 0):
+    """Delete a chat everywhere (messages, search index, vectors, versions). With
+    ``forget_learned=1`` memories learned only from it go too."""
     if not await asyncio.to_thread(chat_history.store().delete, chat_id):
         raise HTTPException(404, "no such chat")
-    return {"status": "deleted"}
+    forgotten = []
+    if forget_learned:
+        forgotten = await asyncio.to_thread(pm.store().forget_chat, chat_id)
+        _PROFILES.clear()
+    _PROFILES.pop(chat_id, None)
+    memory_engine.EXTRACTOR.events.pop(chat_id, None)
+    _forget_traces(chat_id=chat_id)
+    return {"status": "deleted", "forgotten": len(forgotten)}
 
 
 @app.post("/api/chats/delete-all")
@@ -1857,7 +2165,9 @@ async def api_chats_delete_all(request: Request):
     body = await request.json()
     if body.get("confirm") != "DELETE":
         raise HTTPException(400, "send {\"confirm\": \"DELETE\"}")
-    return {"status": "deleted", "count": await asyncio.to_thread(chat_history.store().delete_all)}
+    n = await asyncio.to_thread(chat_history.store().delete_all)
+    _TRACES.clear()
+    return {"status": "deleted", "count": n}
 
 
 @app.get("/api/skills")
@@ -2166,6 +2476,8 @@ async def _prefill_once(raw: bytes, ctx: dict[str, Any]) -> Response:
     if ctx["hivi_chat"]:
         body, _ = await _prepare_chat(body, ctx, note=False)
         draft = context_budget.trim_for_signals(_last_user_text(body))
+        if memory_engine.EMBEDDER.ready() and not ctx["temporary"]:
+            _background(memory_engine.RECALL.prefetch(draft))
         body, auto = await auto_context.apply(body, ctx["chat_id"], draft,
                                               web_mode=request_web_mode(ctx), draft=True)
     # Same HAIE pass as the real message. Templates like Qwen4 write the thinking
@@ -2264,9 +2576,12 @@ async def openai_proxy(path: str, request: Request):
     speed_started = time.perf_counter()
     raw = await request.body()
     ctx = _chat_context(request)
+    if not ctx["internal"]:
+        _note_activity()
     if request.headers.get("x-hivi-prefill") == "1" and path.endswith("chat/completions"):
         return await _prefill(raw, ctx, request)
     user_text = ""
+    convo: list[dict[str, Any]] | None = None
     memory_headers: dict[str, str] = {}
     if ctx["hivi_chat"] and path.endswith("chat/completions"):
         try:
@@ -2276,6 +2591,15 @@ async def openai_proxy(path: str, request: Request):
         if isinstance(body_obj, dict):
             continuing = request.headers.get("x-hivi-continue") == "1"
             user_text = "" if continuing else _last_user_text(body_obj)
+            if not continuing and not ctx["temporary"] and ctx["chat_id"] and not ctx["internal"]:
+                convo = [m for m in body_obj.get("messages", [])
+                         if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
+                if convo and convo[-1].get("role") == "user":
+                    cloud_name = request.headers.get("x-hivi-cloud")
+                    _background(asyncio.to_thread(_persist_arrival, ctx, convo,
+                                                  (cloud_name or STATE.model_id or None)))
+                else:
+                    convo = None
             command = pm.parse_command(user_text) if not ctx["temporary"] and user_text else None
             if command:
                 memory_engine.EXTRACTOR.cancel()
@@ -2285,19 +2609,20 @@ async def openai_proxy(path: str, request: Request):
                     return _sse_text(reply, STATE.model_id, {"X-HIVI-Memory": "command"})
                 return _json_reply(reply, STATE.model_id)
             memory_engine.EXTRACTOR.cancel()   # a new message outranks learning from the last one
-            body_obj, memory_headers = await _prepare_chat(body_obj, ctx)
+            target = cloud_chat.parse_target(request.headers.get("x-hivi-cloud"))
+            body_obj, memory_headers = await _prepare_chat(body_obj, {**ctx, "cloud": target is not None})
             if user_text:
                 body_obj, auto_headers = await auto_context.apply(
                     body_obj, ctx["chat_id"], context_budget.trim_for_signals(user_text),
                     web_mode=request.headers.get("x-hivi-web"), draft=False)
                 memory_headers.update(auto_headers)
             raw = json.dumps(body_obj).encode("utf-8")
-            target = cloud_chat.parse_target(request.headers.get("x-hivi-cloud"))
             if target is not None:
                 on_cloud_reply = None
                 if user_text:
-                    def on_cloud_reply(reply_text: str, _u=user_text, _c=ctx) -> None:
-                        _schedule_extraction(_u, reply_text, _c)
+                    def on_cloud_reply(reply_text: str, _u=user_text, _c=ctx, _cv=convo,
+                                       _m=request.headers.get("x-hivi-cloud")) -> None:
+                        _after_reply(_u, reply_text, _c, _cv, _m)
                 return await cloud_chat.respond(body_obj, target[0], target[1], memory_headers,
                                                 on_reply=on_cloud_reply)
     resolved = await asyncio.to_thread(model_router.resolve, _requested_model(raw))
@@ -2355,8 +2680,8 @@ async def openai_proxy(path: str, request: Request):
         extra.update(memory_headers)
         on_reply = None
         if ctx["hivi_chat"] and user_text:
-            def on_reply(reply_text: str, _u=user_text, _c=ctx) -> None:
-                _schedule_extraction(_u, reply_text, _c)
+            def on_reply(reply_text: str, _u=user_text, _c=ctx, _cv=convo, _m=STATE.model_id) -> None:
+                _after_reply(_u, reply_text, _c, _cv, _m)
 
         async def receive():
             return {"type": "http.request", "body": adapted, "more_body": False}

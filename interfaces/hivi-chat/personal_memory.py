@@ -14,6 +14,7 @@ and never runs the chat model in the reply path.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -26,9 +27,10 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+import sqlite_safety as sq
 from hivi_paths import paths
 
-CATEGORIES = ("about you", "preferences", "people", "projects", "other")
+CATEGORIES = ("about you", "instructions", "preferences", "people", "projects", "tasks", "other")
 _CATEGORY_ORDER = {c: i for i, c in enumerate(CATEGORIES)}
 MAX_TEXT = 300
 
@@ -41,7 +43,19 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "backup_enabled": True,      # BAK-1 daily snapshots
     "backup_dir": "",            # empty = <data_root>/backups
     "backup_keep": 14,
+    "consolidate": True,         # idle-time learning backlog, merging, summaries
+    "embed_memories": True,      # start the embedding side service while idle
+    "cloud_memory": False,       # send profile and recalled memory to cloud models (off: local only)
+    "never_mention": [],         # words/topics HIVI must never bring up from memory
 }
+
+
+def blocked_by(text: str, terms: list[str] | None) -> bool:
+    """Does ``text`` touch a never-mention word or phrase?"""
+    if not terms or not text:
+        return False
+    low = text.lower()
+    return any(t and re.search(rf"(?<!\w){re.escape(t.lower())}", low) for t in terms)
 
 
 def db_path() -> Path:
@@ -121,6 +135,8 @@ def tokens(text: str) -> list[str]:
     out = []
     for w in _WORD.findall((text or "").lower()):
         w = w.strip("._'-")
+        if w.endswith("'s"):
+            w = w[:-2]      # possessive: "Arjun's" is about Arjun
         if not w or w in _STOP:
             continue
         if len(w) > 4 and w.endswith("s") and not w.endswith("ss"):
@@ -190,6 +206,14 @@ _PROJECT = re.compile(
     r"exam|deadline|job search|internship)\b",
     re.IGNORECASE,
 )
+# Standing instructions to HIVI: how to answer, not facts about the user.
+_INSTRUCTION = re.compile(
+    r"^(?:from now on|going forward|in future|always|never|don'?t|do not|stop|please|when (?:you|i)|"
+    r"(?:reply|respond|answer|write|explain|keep|use|avoid|talk|speak)\b)|"
+    r"\b(?:you should|hivi should|answer in|reply in|respond in|answers? (?:short|brief|in)|"
+    r"(?:no|without) (?:emojis?|bullet points|disclaimers))\b",
+    re.IGNORECASE,
+)
 _ABOUT = re.compile(
     r"\b(?:my name|call me|i am|i'm|im|i live|i work|i study|student|years old|born|from|"
     r"based in|mera naam|main\s+\w+\s+hoon)\b",
@@ -197,10 +221,20 @@ _ABOUT = re.compile(
 )
 
 
+# Facts written in the third person ("Is a backend developer", "Likes jazz").
+_ABOUT_3RD = re.compile(r"^(?:is|works|lives|studies|grew up|was born|speaks|has been|comes from|"
+                        r"writes|codes|uses)\b", re.IGNORECASE)
+_PREF_3RD = re.compile(r"^(?:likes|loves|prefers|enjoys|hates|dislikes|is into|is a fan of)\b", re.IGNORECASE)
+
+
 def guess_category(text: str) -> str:
+    if _INSTRUCTION.search(text) and not _ABOUT.search(text):
+        return "instructions"
+    if _PREF_3RD.search(text):
+        return "preferences"
     if _PEOPLE.search(text):
         return "people"
-    if _ABOUT.search(text):
+    if _ABOUT.search(text) or _ABOUT_3RD.search(text):
         return "about you"
     if _PREF.search(text):
         return "preferences"
@@ -213,7 +247,11 @@ def clean_category(value: Any) -> str:
     v = str(value or "").strip().lower()
     aliases = {"about": "about you", "identity": "about you", "profile": "about you",
                "preference": "preferences", "person": "people", "project": "projects",
-               "work": "projects", "tools": "preferences", "tool": "preferences"}
+               "work": "projects", "tools": "preferences", "tool": "preferences",
+               "instruction": "instructions", "procedural": "instructions", "procedure": "instructions",
+               "style": "instructions", "workflow": "instructions", "rules": "instructions",
+               "task": "tasks", "todo": "tasks", "todos": "tasks", "deadline": "tasks", "deadlines": "tasks",
+               "reminder": "tasks", "plan": "tasks", "plans": "tasks", "prospective": "tasks"}
     v = aliases.get(v, v)
     return v if v in CATEGORIES else "other"
 
@@ -276,9 +314,67 @@ def parse_command(text: str) -> tuple[str, str] | None:
 
 
 # --------------------------------------------------------------------------- #
+# Entities and "slots" (what a fact is about, for contradiction checks)
+# --------------------------------------------------------------------------- #
+
+_ENTITY = re.compile(r"(?<![\w.])(?:[A-Z][\w+#.-]*[A-Za-z0-9+#]|[A-Z]{2,}\d*|\w+\d+\w*)(?:\s+[A-Z][\w+#.-]*)*")
+_SUBJECT = re.compile(r"^(?:the\s+)?(?:user|i|i'm|i am|my|he|she|they)\s+(?:is\s+|am\s+|are\s+)?", re.IGNORECASE)
+
+
+def entities(text: str) -> list[str]:
+    """Names, products, places, course codes: capitalised or digit-bearing words."""
+    out: list[str] = []
+    words = (text or "").split()
+    first = words[0] if words else ""
+    for m in _ENTITY.finditer(text or ""):
+        e = m.group(0).strip(" .,'-")
+        if not e or (e == first and " " not in e and not any(ch.isdigit() for ch in e) and not e.isupper()):
+            continue
+        low = e.lower()
+        if low in _STOP or len(low) < 2:
+            continue
+        if low not in out:
+            out.append(low)
+    return out[:12]
+
+
+# Facts that can only have one current value: a newer one replaces the older.
+_SLOTS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"^(?:(?:the\s+)?user(?:'s)?\s+)?(?:name is|is named|named(?=\s+(?-i:[A-Z])[\w'-]+(?:\s+(?-i:[A-Z])[\w'-]+)?\s*\.?$)|is called|goes by|call (?:me|them|him|her))\b",
+                re.I), "name"),
+    (re.compile(r"^(?:lives?|living|based|resides?|stays?)\s+(?:in|at|near)\b", re.I), "home"),
+    (re.compile(r"^(?:moved|relocated)\s+to\b", re.I), "home"),
+    (re.compile(r"^(?:works?|working)\s+(?:at|for)\b|^(?:employed|job)\s+at\b", re.I), "employer"),
+    (re.compile(r"^(?:studies|studying|student)\s+(?:at|in)\b", re.I), "school"),
+    (re.compile(r"^(?:is\s+)?(\d{1,3})\s+years old\b|^age is\b", re.I), "age"),
+    (re.compile(r"^(?:birthday|born on)\b", re.I), "birthday"),
+    (re.compile(r"^time ?zone is\b", re.I), "timezone"),
+    (re.compile(r"^(?:primary|main|default)\s+(os|editor|ide|shell|language|browser|laptop|phone|gpu)\b", re.I),
+     "tool:{0}"),
+    (re.compile(r"^(?:uses|prefers)\s+[\w.+#-]+\s+(?:as|for)\s+(?:the\s+|their\s+|his\s+|her\s+)?"
+                r"(os|editor|ide|shell|language|browser|terminal)\b", re.I), "tool:{0}"),
+    (re.compile(r"^favou?rite\s+([a-z]+(?:\s+[a-z]+)?)\s+is\b", re.I), "favorite:{0}"),
+]
+# People are deliberately not slots: two roommates are both true.
+
+
+def slot(text: str) -> str | None:
+    """The one-value attribute a fact sets ("home", "employer", "tool:editor"), if any."""
+    t = _SUBJECT.sub("", clean_text(text))
+    for pat, key in _SLOTS:
+        m = pat.search(t)
+        if m:
+            return key.format(*(g.lower() for g in m.groups() if g)) if "{0}" in key else key
+    return None
+
+
+# --------------------------------------------------------------------------- #
 # Store
 # --------------------------------------------------------------------------- #
 
+SCHEMA_VERSION = 3
+KINDS = ("semantic", "procedural", "project", "prospective")
+STATUSES = ("active", "disabled", "archived", "superseded")
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS memories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -319,30 +415,161 @@ CREATE TABLE IF NOT EXISTS feedback (
     model TEXT,
     at REAL NOT NULL
 );
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, entities, tokenize='porter unicode61');
+CREATE TABLE IF NOT EXISTS suppressed (
+    hash TEXT PRIMARY KEY,
+    tokens TEXT NOT NULL,
+    at REAL NOT NULL
+);
 """
+_V2_COLUMNS = {
+    "kind": "TEXT NOT NULL DEFAULT 'semantic'",
+    "project": "TEXT",
+    "confidence": "REAL NOT NULL DEFAULT 0.8",
+    "importance": "REAL NOT NULL DEFAULT 0.5",
+    "status": "TEXT NOT NULL DEFAULT 'active'",
+    "evidence": "INTEGER NOT NULL DEFAULT 1",
+    "hits": "INTEGER NOT NULL DEFAULT 0",
+    "last_used": "REAL",
+    "last_seen": "REAL",
+    "expires_at": "REAL",
+    "superseded_by": "INTEGER",
+    "sources": "TEXT",          # JSON list of {"chat", "title", "at"}
+    "entities": "TEXT",
+    "slot": "TEXT",
+}
+_V3_COLUMNS = {
+    "pinned": "INTEGER NOT NULL DEFAULT 0",   # always available, never decays
+    "topic": "TEXT",                          # derived grouping (identity, career, technical…)
+    "valid_until": "REAL",                    # when it stopped being current (superseded / archived)
+    "due_at": "REAL",                         # prospective memory: when it is due
+    "task_state": "TEXT",                     # prospective memory: open | done | dropped
+}
+TASK_STATES = ("open", "done", "dropped")
+TOPICS = ("identity", "communication", "career", "education", "technical", "health", "people",
+          "interests", "goals", "routines", "projects", "tasks", "other")
+_TECH = re.compile(r"\b(?:code|coding|python|rust|go(?:lang)?|java(?:script)?|typescript|c\+\+|linux|windows|macos|"
+                   r"gpu|cpu|vram|model|llm|framework|library|editor|ide|vs ?code|git|docker|api|database|sql|"
+                   r"postgres|sqlite|backend|frontend|server|tabs|spaces|indent)\w*", re.I)
+_CAREER = re.compile(r"\b(?:work|works|job|developer|engineer|company|employer|career|manager|founder|"
+                     r"designer|analyst|freelanc|startup|team lead|backend|frontend)\w*", re.I)
+_EDU = re.compile(r"\b(?:study|studies|student|school|universit|college|degree|course|exam|semester|"
+                  r"class|major)\w*", re.I)
+_HEALTH = re.compile(r"\b(?:allerg|diet|vegetarian|vegan|medic|illness|injur|sleep|fitness|gym|"
+                     r"asthma|diabet)\w*", re.I)
+_GOAL = re.compile(r"\b(?:goal|wants? to|plans? to|hoping|dream|aim|aspire|trying to)\b", re.I)
+_ROUTINE = re.compile(r"\b(?:every (?:day|morning|evening|night|week)|daily|weekly|usually|routine|each "
+                      r"(?:morning|evening))\b", re.I)
+
+
+def topic_of(text: str, category: str) -> str:
+    """A stable topic for grouping the profile. Derived, so it can be recomputed."""
+    if category == "projects":
+        return "projects"
+    if category == "tasks":
+        return "tasks"
+    if category == "people":
+        return "people"
+    if category == "instructions":
+        return "technical" if _TECH.search(text) else "communication"
+    if _HEALTH.search(text):
+        return "health"
+    if _EDU.search(text):
+        return "education"
+    if category == "about you":
+        return "career" if _CAREER.search(text) else "identity"
+    if category == "preferences":
+        return "technical" if _TECH.search(text) else "interests"
+    if _GOAL.search(text):
+        return "goals"
+    if _ROUTINE.search(text):
+        return "routines"
+    if _TECH.search(text):
+        return "technical"
+    return "other"
+
+
+# How a memory came to be known (Phase 5 "source_type"), derived from its origin.
+SOURCE_TYPES = {"manual": "user_confirmed", "rule": "explicit_user_statement", "auto": "inferred_from_chat",
+                "import": "imported", "consolidated": "merged_from_memories"}
 _COLUMNS = ("id", "text", "category", "origin", "source_chat", "source_title",
-            "created_at", "updated_at")
+            "created_at", "updated_at", "kind", "project", "confidence", "importance", "status",
+            "evidence", "hits", "last_used", "last_seen", "expires_at", "superseded_by", "sources",
+            "entities", "slot", "pinned", "topic", "valid_until", "due_at", "task_state")
 # A new fact this close to an existing one is the same fact.
 DUPLICATE_AT = 0.86
+_ORIGIN_CONFIDENCE = {"manual": 0.95, "import": 0.85, "auto": 0.65, "rule": 0.6, "consolidated": 0.7}
+_CATEGORY_IMPORTANCE = {"about you": 0.8, "instructions": 0.85, "preferences": 0.65, "people": 0.6,
+                        "projects": 0.6, "tasks": 0.7, "other": 0.4}
+
+
+def kind_of(category: str) -> str:
+    return {"instructions": "procedural", "projects": "project", "tasks": "prospective"}.get(category, "semantic")
+
+
+def _hash_token(tok: str) -> str:
+    return hashlib.sha1(tok.encode()).hexdigest()[:8]
+
+
+def _suppress_key(text: str) -> tuple[str, list[str]]:
+    toks = sorted(set(tokens(text)))
+    return hashlib.sha256(" ".join(toks).encode()).hexdigest(), [_hash_token(t) for t in toks]
 
 
 class MemoryStore:
-    """Thread-safe; every public method opens its own short transaction."""
+    """Thread-safe; every public write is one atomic transaction."""
 
     def __init__(self, path: Path | None = None) -> None:
         self.path = Path(path) if path else db_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self.version = 0          # bumps on every change to memories: caches key on it
         self._conn = self._open()
 
     def _open(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=10)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.executescript(_SCHEMA)
-        conn.commit()
+        root = (paths.data_root() / "backups" if self.path.resolve() == db_path().resolve()
+                else self.path.parent / "backups")
+        self.upgrade_snapshot = sq.snapshot_before_upgrade(self.path, SCHEMA_VERSION, root)
+        conn = sq.connect(self.path, _SCHEMA)
+        self._migrate(conn)
         return conn
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        v = sq.user_version(conn)
+        if v >= SCHEMA_VERSION:
+            return
+        if v < 2:
+            self._migrate_v2(conn)
+        with sq.tx(conn):
+            for col, decl in _V3_COLUMNS.items():
+                sq.add_column(conn, "memories", col, decl)
+            for r in conn.execute("SELECT id, text, category, status, updated_at FROM memories").fetchall():
+                conn.execute(
+                    "UPDATE memories SET topic = ?, valid_until = CASE WHEN ? IN ('superseded', 'archived') "
+                    "THEN ? ELSE NULL END WHERE id = ?",
+                    (topic_of(r["text"], r["category"]), r["status"], r["updated_at"], r["id"]))
+            sq.set_user_version(conn, SCHEMA_VERSION)
+
+    def _migrate_v2(self, conn: sqlite3.Connection) -> None:
+        with sq.tx(conn):
+            for col, decl in _V2_COLUMNS.items():
+                sq.add_column(conn, "memories", col, decl)
+            rows = conn.execute("SELECT id, text, category, origin, source_chat, source_title, created_at "
+                                "FROM memories").fetchall()
+            conn.execute("DELETE FROM memories_fts")
+            for r in rows:
+                cat = clean_category(r["category"])
+                src = [{"chat": r["source_chat"], "title": r["source_title"], "at": r["created_at"]}] \
+                    if r["source_chat"] or r["source_title"] else []
+                conn.execute(
+                    "UPDATE memories SET kind = ?, confidence = ?, importance = ?, sources = ?, entities = ?, "
+                    "slot = ?, last_seen = created_at WHERE id = ?",
+                    (kind_of(cat), _ORIGIN_CONFIDENCE.get(r["origin"], 0.7),
+                     _CATEGORY_IMPORTANCE.get(cat, 0.5), json.dumps(src), " ".join(entities(r["text"])),
+                     slot(r["text"]), r["id"]))
+                conn.execute("INSERT INTO memories_fts(rowid, text, entities) VALUES(?, ?, ?)",
+                             (r["id"], r["text"], " ".join(entities(r["text"]))))
+            sq.set_user_version(conn, 2)
 
     def close(self) -> None:
         with self._lock:
@@ -356,6 +583,7 @@ class MemoryStore:
         with self._lock:
             self.close()
             self._conn = self._open()
+            self.version += 1
 
     def backup_to(self, target: Path) -> None:
         """Consistent copy even mid-write (SQLite online backup)."""
@@ -366,6 +594,10 @@ class MemoryStore:
                 self._conn.backup(dest)
             finally:
                 dest.close()
+
+    def integrity(self) -> str:
+        with self._lock:
+            return sq._check(self._conn)
 
     # -- settings ---------------------------------------------------------- #
 
@@ -390,6 +622,14 @@ class MemoryStore:
             default = DEFAULT_SETTINGS[key]
             if isinstance(default, bool):
                 value = bool(value)
+            elif isinstance(default, list):
+                items = value if isinstance(value, list) else str(value or "").split(",")
+                value = []
+                for it in items:
+                    it = re.sub(r"\s+", " ", str(it or "")).strip()[:60]
+                    if len(it) >= 2 and it.lower() not in (v.lower() for v in value):
+                        value.append(it)
+                value = value[:40]
             elif isinstance(default, int):
                 try:
                     value = max(1, min(365, int(value)))
@@ -398,21 +638,27 @@ class MemoryStore:
             else:
                 value = str(value or "").strip()[:200]
             clean[key] = value
-        with self._lock:
+        with self._lock, sq.tx(self._conn):
             for key, value in clean.items():
                 self._conn.execute(
                     "INSERT INTO settings(key, value) VALUES(?, ?) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (key, json.dumps(value)),
                 )
-            self._conn.commit()
         return self.settings()
 
     # -- reading ----------------------------------------------------------- #
 
     @staticmethod
     def _row(row: sqlite3.Row) -> dict[str, Any]:
-        return {k: row[k] for k in _COLUMNS}
+        out = {k: row[k] for k in _COLUMNS}
+        try:
+            out["sources"] = json.loads(out["sources"]) if out["sources"] else []
+        except ValueError:
+            out["sources"] = []
+        out["pinned"] = bool(out.get("pinned"))
+        out["source_type"] = SOURCE_TYPES.get(out["origin"], "unknown")
+        return out
 
     def get(self, memory_id: int) -> dict[str, Any] | None:
         with self._lock:
@@ -421,43 +667,100 @@ class MemoryStore:
             ).fetchone()
         return self._row(row) if row else None
 
-    def all(self, query: str = "") -> list[dict[str, Any]]:
+    def all(self, query: str = "", *, status: str | None = "visible", category: str | None = None,
+            kind: str | None = None) -> list[dict[str, Any]]:
+        """Memories, newest first. ``status``: "visible" (active and disabled, the
+        default), "active", a single status, or None for every row."""
+        where, args = [], []
+        if status == "visible":
+            where.append("status IN ('active', 'disabled')")
+        elif status:
+            where.append("status = ?")
+            args.append(status)
+        if category:
+            where.append("category = ?")
+            args.append(category)
+        if kind:
+            where.append("kind = ?")
+            args.append(kind)
+        sql = f"SELECT {', '.join(_COLUMNS)} FROM memories"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
         with self._lock:
-            rows = self._conn.execute(
-                f"SELECT {', '.join(_COLUMNS)} FROM memories ORDER BY updated_at DESC, id DESC"
-            ).fetchall()
+            rows = self._conn.execute(sql + " ORDER BY updated_at DESC, id DESC", args).fetchall()
         items = [self._row(r) for r in rows]
         q = (query or "").strip().lower()
         if q:
+            ids = {i for i, _ in self.fts_search(q, limit=200)}
             items = [m for m in items
-                     if q in m["text"].lower() or q in m["category"]
+                     if m["id"] in ids or q in m["text"].lower() or q in m["category"]
                      or coverage(q, m["text"]) >= 0.5]
         return items
 
-    def count(self) -> int:
+    def active(self) -> list[dict[str, Any]]:
+        """What recall and the profile may use: active and not expired."""
+        now = time.time()
+        return [m for m in self.all(status="active") if not m["expires_at"] or m["expires_at"] > now]
+
+    def count(self, status: str | None = "visible") -> int:
+        return len(self.all(status=status)) if status else self._count_all()
+
+    def _count_all(self) -> int:
         with self._lock:
             return int(self._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
 
-    def vectors(self) -> dict[int, list[float]]:
+    def counts(self) -> dict[str, int]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, embedding FROM memories WHERE embedding IS NOT NULL"
-            ).fetchall()
+            rows = self._conn.execute("SELECT status, COUNT(*) FROM memories GROUP BY status").fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    def fts_search(self, query: str, limit: int = 30) -> list[tuple[int, float]]:
+        """(memory id, bm25) for memories sharing words with ``query``; lower is better."""
+        terms = [t for t in tokens(query) if len(t) > 1]
+        if not terms:
+            return []
+        match = " OR ".join('"' + t.replace('"', "") + '"' for t in terms[:24])
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    "SELECT rowid, bm25(memories_fts) FROM memories_fts WHERE memories_fts MATCH ? "
+                    "ORDER BY bm25(memories_fts) LIMIT ?", (match, int(limit))).fetchall()
+            except sqlite3.OperationalError:
+                return []
+        return [(int(r[0]), float(r[1])) for r in rows]
+
+    def vectors(self, model: str | None = None) -> dict[int, list[float]]:
+        sql = "SELECT id, embedding FROM memories WHERE embedding IS NOT NULL"
+        args: tuple = ()
+        if model:
+            sql += " AND embed_model = ?"
+            args = (model,)
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
         return {r["id"]: v for r in rows if (v := unpack_vector(r["embedding"]))}
 
-    def set_vector(self, memory_id: int, vec: list[float], model: str) -> None:
+    def without_vectors(self, model: str, limit: int = 64) -> list[dict[str, Any]]:
         with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, text FROM memories WHERE status != 'superseded' AND "
+                "(embedding IS NULL OR embed_model IS NOT ?) LIMIT ?", (model, int(limit))).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_vector(self, memory_id: int, vec: list[float], model: str) -> None:
+        with self._lock, sq.tx(self._conn):
             self._conn.execute(
                 "UPDATE memories SET embedding = ?, embed_model = ? WHERE id = ?",
                 (pack_vector(vec), model, memory_id),
             )
-            self._conn.commit()
+            self.version += 1
 
-    def find_duplicate(self, text: str, *, exclude: int | None = None) -> dict[str, Any] | None:
+    def find_duplicate(self, text: str, *, exclude: int | None = None,
+                       statuses: tuple[str, ...] = ("active", "disabled", "archived", "superseded")
+                       ) -> dict[str, Any] | None:
         norm = normalize(text)
         best, best_sim = None, 0.0
-        for m in self.all():
-            if m["id"] == exclude:
+        for m in self.all(status=None):
+            if m["id"] == exclude or m["status"] not in statuses:
                 continue
             if normalize(m["text"]) == norm:
                 return m
@@ -468,10 +771,35 @@ class MemoryStore:
 
     def related(self, text: str, limit: int = 6) -> list[dict[str, Any]]:
         """Existing memories on the same subject (for the extraction pass)."""
-        scored = [(lexical_similarity(text, m["text"]), m) for m in self.all()]
-        scored = [s for s in scored if s[0] > 0.12]
-        scored.sort(key=lambda s: s[0], reverse=True)
-        return [m for _, m in scored[:limit]]
+        scored = [(lexical_similarity(text, m["text"]), m) for m in self.all(status="active")]
+        s_key = slot(text)
+        if s_key:
+            scored += [(0.99, m) for m in self.all(status="active") if m["slot"] == s_key]
+        seen, out = set(), []
+        for s, m in sorted(scored, key=lambda s: s[0], reverse=True):
+            if s > 0.12 and m["id"] not in seen:
+                seen.add(m["id"])
+                out.append(m)
+        return out[:limit]
+
+    def by_slot(self, key: str) -> list[dict[str, Any]]:
+        return [m for m in self.all(status="active") if m["slot"] == key]
+
+    def is_suppressed(self, text: str) -> bool:
+        """Was a memory like this deleted by the user? Then it is never learned again."""
+        h, toks = _suppress_key(text)
+        if not toks:
+            return False
+        with self._lock:
+            rows = self._conn.execute("SELECT hash, tokens FROM suppressed").fetchall()
+        mine = set(toks)
+        for r in rows:
+            if r["hash"] == h:
+                return True
+            theirs = set(json.loads(r["tokens"]))
+            if theirs and len(mine & theirs) / math.sqrt(len(mine) * len(theirs)) >= DUPLICATE_AT:
+                return True
+        return False
 
     # -- writing (every change lands in history for undo) ------------------- #
 
@@ -490,33 +818,90 @@ class MemoryStore:
              None if old is None else json.dumps(old), time.time()),
         )
 
+    def _index(self, memory_id: int, text: str | None) -> None:
+        self._conn.execute("DELETE FROM memories_fts WHERE rowid = ?", (memory_id,))
+        if text is not None:
+            self._conn.execute("INSERT INTO memories_fts(rowid, text, entities) VALUES(?, ?, ?)",
+                               (memory_id, text, " ".join(entities(text))))
+
+    @staticmethod
+    def _add_source(sources: list[dict], chat_id: str | None, chat_title: str | None) -> list[dict]:
+        if not chat_id and not chat_title:
+            return sources
+        if any(s.get("chat") == chat_id and chat_id for s in sources):
+            return sources
+        return [*sources, {"chat": chat_id, "title": (chat_title or "")[:120] or None, "at": time.time()}][-12:]
+
     def add(self, text: str, *, category: str | None = None, origin: str = "manual",
             chat_id: str | None = None, chat_title: str | None = None,
-            batch: str | None = None) -> tuple[str, dict[str, Any] | None]:
-        """("added" | "duplicate" | "sensitive" | "empty", memory)."""
+            batch: str | None = None, project: str | None = None, confidence: float | None = None,
+            expires_at: float | None = None, due_at: float | None = None,
+            pinned: bool = False) -> tuple[str, dict[str, Any] | None]:
+        """("added" | "duplicate" | "sensitive" | "empty" | "suppressed", memory).
+
+        A duplicate is evidence: the existing memory gains confidence and a source
+        (and comes back if it had been archived or superseded)."""
         if is_sensitive(text):
             return "sensitive", None
         text = clean_text(text)
         if len(text) < 3:
             return "empty", None
+        if origin != "manual" and self.is_suppressed(text):
+            return "suppressed", None
+        batch = batch or self.new_batch()
         dup = self.find_duplicate(text)
         if dup is not None:
-            return "duplicate", dup
+            self.reinforce(dup["id"], chat_id=chat_id, chat_title=chat_title, batch=batch,
+                           revive=origin == "manual" or dup["status"] in ("archived",))
+            return "duplicate", self.get(dup["id"])
         cat = clean_category(category) if category else guess_category(text)
         now = time.time()
-        with self._lock:
+        conf = confidence if confidence is not None else _ORIGIN_CONFIDENCE.get(origin, 0.7)
+        sources = self._add_source([], chat_id, chat_title)
+        ents = " ".join(entities(text))
+        with self._lock, sq.tx(self._conn):
             cur = self._conn.execute(
-                "INSERT INTO memories(text, category, origin, source_chat, source_title, "
-                "created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
-                (text, cat, origin, chat_id, (chat_title or "")[:120] or None, now, now),
+                "INSERT INTO memories(text, category, origin, source_chat, source_title, created_at, "
+                "updated_at, kind, project, confidence, importance, status, evidence, last_seen, expires_at, "
+                "sources, entities, slot, pinned, topic, due_at, task_state) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (text, cat, origin, chat_id, (chat_title or "")[:120] or None, now, now, kind_of(cat),
+                 (project or "")[:80] or None, max(0.05, min(0.99, conf)), _CATEGORY_IMPORTANCE.get(cat, 0.5),
+                 now, expires_at, json.dumps(sources), ents, slot(text), int(bool(pinned)),
+                 topic_of(text, cat), due_at, "open" if cat == "tasks" else None),
             )
             mid = int(cur.lastrowid)
-            self._log(batch or self.new_batch(), "add", mid, new_text=text, new_category=cat)
-            self._conn.commit()
+            self._index(mid, text)
+            self._log(batch, "add", mid, new_text=text, new_category=cat)
+            self.version += 1
         return "added", self.get(mid)
 
+    def reinforce(self, memory_id: int, *, chat_id: str | None = None, chat_title: str | None = None,
+                  batch: str | None = None, revive: bool = False) -> dict[str, Any] | None:
+        """The same fact came up again: more evidence, more confidence."""
+        old = self.get(memory_id)
+        if old is None:
+            return None
+        sources = self._add_source(old["sources"], chat_id, chat_title)
+        new_source = len(sources) > len(old["sources"])
+        status = "active" if revive and old["status"] in ("archived", "superseded") else old["status"]
+        if not new_source and status == old["status"]:
+            return old
+        with self._lock, sq.tx(self._conn):
+            self._conn.execute(
+                "UPDATE memories SET evidence = evidence + ?, confidence = MIN(0.99, confidence + ?), "
+                "sources = ?, last_seen = ?, status = ?, superseded_by = CASE WHEN ? = 'active' THEN NULL "
+                "ELSE superseded_by END WHERE id = ?",
+                (1 if new_source else 0, 0.08 if new_source else 0.0, json.dumps(sources), time.time(),
+                 status, status, memory_id))
+            self._log(batch or self.new_batch(), "update", memory_id, old=old, new_text=old["text"],
+                      new_category=old["category"])
+            self.version += 1
+        return self.get(memory_id)
+
     def update(self, memory_id: int, text: str | None = None, category: str | None = None,
-               *, batch: str | None = None) -> tuple[str, dict[str, Any] | None]:
+               *, batch: str | None = None, chat_id: str | None = None, chat_title: str | None = None,
+               project: str | None = None) -> tuple[str, dict[str, Any] | None]:
         old = self.get(memory_id)
         if old is None:
             return "missing", None
@@ -526,42 +911,175 @@ class MemoryStore:
         new_cat = clean_category(category) if category else old["category"]
         if len(new_text) < 3:
             return "empty", old
-        if new_text == old["text"] and new_cat == old["category"]:
+        if new_text == old["text"] and new_cat == old["category"] and not project:
             return "unchanged", old
-        with self._lock:
+        sources = self._add_source(old["sources"], chat_id, chat_title)
+        with self._lock, sq.tx(self._conn):
             self._conn.execute(
-                "UPDATE memories SET text = ?, category = ?, updated_at = ?, "
+                "UPDATE memories SET text = ?, category = ?, kind = ?, updated_at = ?, last_seen = ?, "
+                "sources = ?, entities = ?, slot = ?, project = COALESCE(?, project), topic = ?, "
+                "importance = MAX(importance, ?), "
                 "embedding = CASE WHEN ? THEN NULL ELSE embedding END WHERE id = ?",
-                (new_text, new_cat, time.time(), new_text != old["text"], memory_id),
+                (new_text, new_cat, kind_of(new_cat), time.time(), time.time(), json.dumps(sources),
+                 " ".join(entities(new_text)), slot(new_text), project, topic_of(new_text, new_cat),
+                 _CATEGORY_IMPORTANCE.get(new_cat, 0.5),
+                 new_text != old["text"], memory_id),
             )
+            self._index(memory_id, new_text)
             self._log(batch or self.new_batch(), "update", memory_id, old=old,
                       new_text=new_text, new_category=new_cat)
-            self._conn.commit()
+            self.version += 1
         return "updated", self.get(memory_id)
 
-    def delete(self, memory_id: int, *, batch: str | None = None) -> dict[str, Any] | None:
+    def refresh_slots(self) -> int:
+        """Re-derive each active memory's one-value slot with the current rules
+        (rules improve; rows written under older rules would never be reconciled)."""
+        n = 0
+        with self._lock:
+            rows = self._conn.execute("SELECT id, text, slot FROM memories WHERE status = 'active'").fetchall()
+            changed = [(slot(r["text"]), r["id"]) for r in rows if slot(r["text"]) != r["slot"]]
+            if changed:
+                with sq.tx(self._conn):
+                    self._conn.executemany("UPDATE memories SET slot = ? WHERE id = ?", changed)
+                    self.version += 1
+                n = len(changed)
+        return n
+
+    def set_status(self, memory_id: int, status: str, *, batch: str | None = None,
+                   superseded_by: int | None = None) -> dict[str, Any] | None:
+        """active | disabled (kept, never used) | archived | superseded."""
+        if status not in STATUSES:
+            raise ValueError(f"status must be one of {STATUSES}")
+        old = self.get(memory_id)
+        if old is None:
+            return None
+        if old["status"] == status and old["superseded_by"] == superseded_by:
+            return old
+        with self._lock, sq.tx(self._conn):
+            now = time.time()
+            self._conn.execute(
+                "UPDATE memories SET status = ?, superseded_by = ?, updated_at = ?, "
+                "valid_until = CASE WHEN ? IN ('superseded', 'archived') THEN ? ELSE NULL END WHERE id = ?",
+                (status, superseded_by, now, status, now, memory_id))
+            self._log(batch or self.new_batch(), "status", memory_id, old=old, new_text=old["text"],
+                      new_category=old["category"])
+            self.version += 1
+        return self.get(memory_id)
+
+    def pin(self, memory_id: int, pinned: bool = True, *, batch: str | None = None) -> dict[str, Any] | None:
+        """A pinned memory is always given to the model and never archived by decay."""
+        old = self.get(memory_id)
+        if old is None:
+            return None
+        with self._lock, sq.tx(self._conn):
+            self._conn.execute("UPDATE memories SET pinned = ? WHERE id = ?", (int(bool(pinned)), memory_id))
+            self._log(batch or self.new_batch(), "pin" if pinned else "unpin", memory_id, old=old,
+                      new_text=old["text"], new_category=old["category"])
+            self.version += 1
+        return self.get(memory_id)
+
+    def set_task(self, memory_id: int, state: str, *, due_at: float | None = None,
+                 batch: str | None = None) -> dict[str, Any] | None:
+        """Prospective memory: mark a task done / dropped / open again, or move its date."""
+        if state not in TASK_STATES:
+            raise ValueError(f"state must be one of {TASK_STATES}")
+        old = self.get(memory_id)
+        if old is None or old["kind"] != "prospective":
+            return None
+        with self._lock, sq.tx(self._conn):
+            self._conn.execute("UPDATE memories SET task_state = ?, due_at = COALESCE(?, due_at), updated_at = ? "
+                               "WHERE id = ?", (state, due_at, time.time(), memory_id))
+            self._log(batch or self.new_batch(), "task", memory_id, old=old, new_text=old["text"],
+                      new_category=old["category"])
+            self.version += 1
+        return self.get(memory_id)
+
+    def tasks(self, state: str | None = "open") -> list[dict[str, Any]]:
+        items = [m for m in self.all(status="active", kind="prospective")
+                 if state is None or (m["task_state"] or "open") == state]
+        items.sort(key=lambda m: (m["due_at"] is None, m["due_at"] or 0, -m["updated_at"]))
+        return items
+
+    def merge(self, keep_id: int, drop_id: int, *, batch: str | None = None) -> dict[str, Any] | None:
+        """Fold a duplicate into ``keep_id``: evidence and sources move over, the
+        duplicate is kept as "superseded" (nothing is destroyed)."""
+        keep, drop = self.get(keep_id), self.get(drop_id)
+        if keep is None or drop is None or keep_id == drop_id:
+            return None
+        batch = batch or self.new_batch()
+        sources = keep["sources"]
+        for s in drop["sources"]:
+            sources = self._add_source(sources, s.get("chat"), s.get("title"))
+        with self._lock, sq.tx(self._conn):
+            self._log(batch, "update", keep_id, old=keep, new_text=keep["text"], new_category=keep["category"])
+            self._conn.execute(
+                "UPDATE memories SET evidence = evidence + ?, confidence = MIN(0.99, MAX(confidence, ?) + 0.05), "
+                "sources = ?, hits = hits + ?, last_seen = MAX(COALESCE(last_seen, 0), ?), "
+                "importance = MAX(importance, ?) WHERE id = ?",
+                (drop["evidence"], drop["confidence"], json.dumps(sources), drop["hits"],
+                 drop["last_seen"] or drop["created_at"], drop["importance"], keep_id))
+            self._log(batch, "status", drop_id, old=drop, new_text=drop["text"], new_category=drop["category"])
+            self._conn.execute("UPDATE memories SET status = 'superseded', superseded_by = ? WHERE id = ?",
+                               (keep_id, drop_id))
+            self.version += 1
+        return self.get(keep_id)
+
+    def touch(self, ids: Iterable[int]) -> None:
+        """These memories were used in a reply (recency of use and popularity)."""
+        ids = list(ids)
+        if not ids:
+            return
+        with self._lock, sq.tx(self._conn):
+            self._conn.executemany("UPDATE memories SET hits = hits + 1, last_used = ? WHERE id = ?",
+                                   [(time.time(), i) for i in ids])
+
+    def delete(self, memory_id: int, *, batch: str | None = None, purge: bool = False) -> dict[str, Any] | None:
+        """Remove a memory and its search entry and vector (same row). ``purge``
+        also erases its undo trail and remembers (as hashes only) not to learn it
+        again from old chats."""
         old = self.get(memory_id)
         if old is None:
             return None
         with self._lock:
-            self._conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
-            self._log(batch or self.new_batch(), "delete", memory_id, old=old)
-            self._conn.commit()
+            with sq.tx(self._conn):
+                self._conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+                self._index(memory_id, None)
+                if purge:
+                    self._conn.execute("DELETE FROM history WHERE memory_id = ?", (memory_id,))
+                    h, toks = _suppress_key(old["text"])
+                    self._conn.execute("INSERT OR REPLACE INTO suppressed(hash, tokens, at) VALUES(?, ?, ?)",
+                                       (h, json.dumps(toks), time.time()))
+                    # Duplicates folded into it go too.
+                    for r in self._conn.execute("SELECT id FROM memories WHERE superseded_by = ?",
+                                                (memory_id,)).fetchall():
+                        self._conn.execute("DELETE FROM memories WHERE id = ?", (r[0],))
+                        self._index(r[0], None)
+                        self._conn.execute("DELETE FROM history WHERE memory_id = ?", (r[0],))
+                else:
+                    self._log(batch or self.new_batch(), "delete", memory_id, old=old)
+                self.version += 1
+            if purge:
+                sq.scrub_wal(self._conn)
         return old
 
     def delete_all(self) -> int:
         """Gone for good: no undo trail is kept for a full wipe."""
         with self._lock:
-            n = self._conn.execute("DELETE FROM memories").rowcount
-            self._conn.execute("DELETE FROM history")
-            self._conn.commit()
+            with sq.tx(self._conn):
+                n = self._conn.execute("DELETE FROM memories").rowcount
+                self._conn.execute("DELETE FROM memories_fts")
+                self._conn.execute("DELETE FROM history")
+                self.version += 1
+            sq.scrub_wal(self._conn)
         return int(n or 0)
 
     def forget(self, query: str, *, batch: str | None = None,
                limit: int = 5) -> list[dict[str, Any]]:
         """Delete the memories a "forget …" names. Conservative: needs a clear match."""
         scored = []
-        for m in self.all():
+        for m in self.all(status=None):
+            if m["status"] == "superseded":
+                continue
             cov = coverage(query, m["text"])
             sim = lexical_similarity(query, m["text"])
             score = max(cov, sim)
@@ -574,11 +1092,23 @@ class MemoryStore:
         # Only the clear winners: a near-tie set, not everything that shares a word.
         chosen = [m for s, m in scored if s >= max(0.6, top - 0.15)][:limit]
         batch = batch or self.new_batch()
-        return [d for m in chosen if (d := self.delete(m["id"], batch=batch))]
+        out = []
+        for m in chosen:
+            d = self.delete(m["id"], batch=batch)
+            if d:
+                # "Forget" means don't learn it again either (the undo chip still works).
+                h, toks = _suppress_key(m["text"])
+                with self._lock, sq.tx(self._conn):
+                    self._conn.execute("INSERT OR REPLACE INTO suppressed(hash, tokens, at) VALUES(?, ?, ?)",
+                                       (h, json.dumps(toks), time.time()))
+                out.append(d)
+        return out
 
     def undo(self, batch: str) -> int:
         """Reverse one batch of changes (newest first). Returns how many were undone."""
-        with self._lock:
+        cols = ", ".join(_COLUMNS)
+        marks = ", ".join("?" for _ in _COLUMNS)
+        with self._lock, sq.tx(self._conn):
             rows = self._conn.execute(
                 "SELECT * FROM history WHERE batch = ? ORDER BY id DESC", (batch,)
             ).fetchall()
@@ -588,42 +1118,53 @@ class MemoryStore:
                     n += self._conn.execute(
                         "DELETE FROM memories WHERE id = ?", (r["memory_id"],)
                     ).rowcount
-                elif r["action"] == "update":
-                    n += self._conn.execute(
-                        "UPDATE memories SET text = ?, category = ?, updated_at = ?, "
-                        "embedding = NULL WHERE id = ?",
-                        (r["old_text"], r["old_category"], time.time(), r["memory_id"]),
-                    ).rowcount
-                elif r["action"] == "delete" and r["snapshot"]:
+                    self._index(r["memory_id"], None)
+                elif r["action"] in ("update", "status", "delete") and r["snapshot"]:
                     old = json.loads(r["snapshot"])
-                    self._conn.execute(
-                        "INSERT OR REPLACE INTO memories(id, text, category, origin, source_chat, "
-                        "source_title, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                        tuple(old[k] for k in _COLUMNS),
-                    )
+                    old.setdefault("sources", [])
+                    vals = [json.dumps(old.get(k) or []) if k == "sources" else old.get(k) for k in _COLUMNS]
+                    defaults = {"kind": kind_of(old.get("category", "other")), "confidence": 0.8,
+                                "importance": 0.5, "status": "active", "evidence": 1, "hits": 0}
+                    vals = [defaults.get(k) if v is None and k in defaults else v for k, v in zip(_COLUMNS, vals)]
+                    self._conn.execute(f"INSERT OR REPLACE INTO memories({cols}) VALUES({marks})", vals)
+                    self._index(old["id"], old["text"])
+                    if r["action"] == "delete":
+                        h, _ = _suppress_key(old["text"])
+                        self._conn.execute("DELETE FROM suppressed WHERE hash = ?", (h,))
                     n += 1
             self._conn.execute("DELETE FROM history WHERE batch = ?", (batch,))
-            self._conn.commit()
+            self.version += 1
         return n
 
     def prune_history(self, keep_days: float = 30) -> None:
-        with self._lock:
+        with self._lock, sq.tx(self._conn):
             self._conn.execute("DELETE FROM history WHERE at < ?",
                                (time.time() - keep_days * 86400,))
-            self._conn.commit()
+
+    def forget_chat(self, chat_id: str) -> list[dict[str, Any]]:
+        """Delete what was learned only from this chat (when the chat is deleted)."""
+        gone = []
+        for m in self.all(status=None):
+            chats = {s.get("chat") for s in m["sources"]} or {m["source_chat"]}
+            if chats == {chat_id} and m["origin"] != "manual":
+                if self.delete(m["id"], purge=True):
+                    gone.append(m)
+        return gone
 
     # -- export / import ---------------------------------------------------- #
 
     def export_json(self) -> dict[str, Any]:
         return {
             "format": "hivi-memory",
-            "version": 1,
+            "version": 2,
             "exported_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "memories": [
                 {"text": m["text"], "category": m["category"], "origin": m["origin"],
                  "created_at": m["created_at"], "updated_at": m["updated_at"],
-                 "source_title": m["source_title"]}
-                for m in self.all()
+                 "source_title": m["source_title"], "kind": m["kind"], "status": m["status"],
+                 "confidence": round(m["confidence"], 2), "evidence": m["evidence"], "project": m["project"],
+                 "sources": [{"title": s.get("title"), "at": s.get("at")} for s in m["sources"]]}
+                for m in self.all(status=None) if m["status"] != "superseded"
             ],
         }
 
@@ -646,7 +1187,7 @@ class MemoryStore:
         for item in items:
             status, _ = self.add(str(item.get("text", "")), category=item.get("category"),
                                  origin="import", chat_title=item.get("source_title"),
-                                 batch=batch)
+                                 batch=batch, project=item.get("project"))
             counts[status] = counts.get(status, 0) + 1
         return counts
 
@@ -654,14 +1195,13 @@ class MemoryStore:
 
     def add_feedback(self, *, rating: int, prompt: str, reply: str, better: str = "",
                      chat_id: str | None = None, model: str | None = None) -> int:
-        with self._lock:
+        with self._lock, sq.tx(self._conn):
             cur = self._conn.execute(
                 "INSERT INTO feedback(chat_id, rating, prompt, reply, better, model, at) "
                 "VALUES(?, ?, ?, ?, ?, ?, ?)",
                 (chat_id, 1 if rating > 0 else -1, prompt[:8000], reply[:16000],
                  (better or "")[:8000] or None, model, time.time()),
             )
-            self._conn.commit()
             return int(cur.lastrowid)
 
     def feedback_stats(self) -> dict[str, int]:
@@ -680,9 +1220,23 @@ class MemoryStore:
 
     def delete_feedback(self) -> int:
         with self._lock:
-            n = self._conn.execute("DELETE FROM feedback").rowcount
-            self._conn.commit()
+            with sq.tx(self._conn):
+                n = self._conn.execute("DELETE FROM feedback").rowcount
+            sq.scrub_wal(self._conn)
         return int(n or 0)
+
+    def stats(self) -> dict[str, Any]:
+        size = sum(p.stat().st_size for p in self.path.parent.glob(self.path.name + "*") if p.is_file())
+        with self._lock:
+            kinds = dict(self._conn.execute(
+                "SELECT kind, COUNT(*) FROM memories WHERE status = 'active' GROUP BY kind").fetchall())
+            vec = self._conn.execute(
+                "SELECT embed_model, COUNT(*) FROM memories WHERE embedding IS NOT NULL GROUP BY embed_model"
+            ).fetchall()
+        return {"by_status": self.counts(), "by_kind": kinds, "vectors": {r[0]: r[1] for r in vec},
+                "bytes": size}
+
+
 
 
 def parse_import(raw: str) -> list[dict[str, Any]]:
@@ -718,19 +1272,35 @@ def parse_import(raw: str) -> list[dict[str, Any]]:
     return out
 
 
+
+
 # --------------------------------------------------------------------------- #
 # Prompt blocks
 # --------------------------------------------------------------------------- #
 
 PROFILE_CHARS = 1800      # ≈ 450 tokens, the "who you are" block in the system prompt
+INSTRUCTION_CHARS = 700   # ≈ 175 tokens of standing instructions (procedural memory)
 RECALL_CHARS = 900        # ≈ 225 tokens per message for recalled memories
 RECALL_MAX = 6
+# A learned instruction joins every chat once it is this sure (seen twice, or said
+# as "from now on / always / never").
+INSTRUCTION_MIN_CONFIDENCE = 0.7
+
+
+def _usable(m: dict[str, Any]) -> bool:
+    return m.get("status", "active") == "active" and not (m.get("expires_at") and m["expires_at"] < time.time())
 
 
 def profile_memories(items: list[dict[str, Any]], budget: int = PROFILE_CHARS) -> list[dict[str, Any]]:
-    """The most important memories that fit the budget: who they are, then preferences…"""
-    ordered = sorted(items, key=lambda m: (_CATEGORY_ORDER.get(m["category"], 9),
-                                           -m["updated_at"]))
+    """The most important memories that fit the budget: who they are, then preferences…
+    Projects and passing facts reach a reply through recall instead."""
+    # Project facts stay inside their project (recall brings them when that project
+    # is in play); tasks are surfaced by recall when relevant. Pinned facts always come.
+    pool = [m for m in items if _usable(m) and m.get("kind") != "procedural"
+            and (m.get("pinned") or m.get("kind", "semantic") == "semantic")]
+    ordered = sorted(pool, key=lambda m: (not m.get("pinned"), _CATEGORY_ORDER.get(m["category"], 9),
+                                          -(m.get("confidence") or 0.8) * (m.get("importance") or 0.5),
+                                          -m["updated_at"]))
     chosen, used = [], 0
     for m in ordered:
         cost = len(m["text"]) + 3
@@ -741,10 +1311,30 @@ def profile_memories(items: list[dict[str, Any]], budget: int = PROFILE_CHARS) -
     return chosen
 
 
-def profile_block(items: list[dict[str, Any]], user_name: str = "") -> str:
+def instruction_memories(items: list[dict[str, Any]], budget: int = INSTRUCTION_CHARS) -> list[dict[str, Any]]:
+    """Standing instructions (procedural memory) sure enough to apply to every chat."""
+    pool = [m for m in items if _usable(m) and m.get("kind") == "procedural"
+            and ((m.get("confidence") or 0) >= INSTRUCTION_MIN_CONFIDENCE or m.get("origin") == "manual"
+                 or m.get("pinned"))]
+    pool.sort(key=lambda m: (-(m.get("confidence") or 0), -m["updated_at"]))
+    out, used = [], 0
+    for m in pool:
+        cost = len(m["text"]) + 3
+        if used + cost > budget:
+            continue
+        out.append(m)
+        used += cost
+    return out
+
+
+def profile_block(items: list[dict[str, Any]], user_name: str = "",
+                  instructions: list[dict[str, Any]] | None = None) -> str:
     lines = []
     if user_name:
         lines.append(f"The user's name is {user_name}. Use it now and then, not in every reply.")
+    if instructions:
+        lines.append("How the user has asked you to work (follow these unless they say otherwise now):")
+        lines += [f"- {m['text']}" for m in instructions]
     if items:
         lines.append(
             "What you know about the user from earlier chats (saved on this PC). Use a fact "

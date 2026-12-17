@@ -190,7 +190,7 @@ async def test_continuation_resumes_the_partial_answer(backend, monkeypatch, tmp
     store = pm.MemoryStore(tmp_path / "data" / "memory" / "memory.db")
     pm.set_store(store)
     scheduled = []
-    monkeypatch.setattr(server, "_schedule_extraction", lambda *a: scheduled.append(a))
+    monkeypatch.setattr(server, "_schedule_extraction", lambda *a, **kw: scheduled.append(a))
     partial = "```python\ndef main():\n    for i in range(10):\n"
     body = _body(("user", "write a long script"), ("assistant", partial), max_tokens=512)
     async with _client() as c:
